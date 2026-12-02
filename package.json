@@ -1,0 +1,84 @@
+{
+  "name": "inkmate-reader",
+  "version": "0.4.0",
+  "description": "墨伴 (InkMate Reader) - 本地优先的 AI 深度陪读桌面工作台",
+  "author": "xinsen123",
+  "license": "MIT",
+  "homepage": "https://github.com/xinsen123/inkmate-reader",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xinsen123/inkmate-reader.git"
+  },
+  "private": true,
+  "type": "module",
+  "main": "dist-electron/main.mjs",
+  "scripts": {
+    "dev": "tsx watch server/index.ts",
+    "dev:web": "vite",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build": "vite build && npm run build:electron && tsc --noEmit",
+    "start": "tsx server/index.ts",
+    "desktop": "npm run build && electron .",
+    "dist:portable": "npm run build && electron-builder --win portable dir",
+    "test": "node --experimental-strip-types --test server/tests/*.test.ts"
+  },
+  "build": {
+    "appId": "com.moban.aireader",
+    "productName": "墨伴",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "build/icon.png",
+      "package.json",
+      "!node_modules/**/*",
+      "node_modules/pdfjs-dist/legacy/build/**/*",
+      "node_modules/pdfjs-dist/package.json"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "墨伴-${version}-portable.exe"
+    }
+  },
+  "dependencies": {
+    "fast-xml-parser": "^4.5.3",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.475.0",
+    "marked": "^15.0.7",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.14",
+    "@types/node": "^22.13.10",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0",
+    "tailwindcss": "^4.0.14",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.2"
+  }
+}
