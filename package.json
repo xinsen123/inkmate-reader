@@ -1,6 +1,6 @@
 {
   "name": "inkmate-reader",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "墨伴 (InkMate Reader) - 本地优先的 AI 深度陪读桌面工作台",
   "author": "xinsen123",
   "license": "MIT",
@@ -56,7 +56,7 @@
       "icon": "build/icon.ico"
     },
     "portable": {
-      "artifactName": "墨伴-${version}-portable.exe"
+      "artifactName": "InkMate-Reader-${version}-portable.exe"
     }
   },
   "dependencies": {

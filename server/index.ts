@@ -7,11 +7,18 @@ import { ReaderDB } from './db.ts';
 import { parseDocx, parseEpub, parseHtml, parseMarkdown, parsePdf, parseTxt } from './parsers.ts';
 import { alignParagraphs, isFrontMatterTitle } from './aligner.ts';
 import {
+  activateProvider,
   buildReadingSystemPrompt,
+  createProvider,
+  deleteProvider,
+  ensureProviders,
+  fetchProviderModels,
   getEffectiveAiConfig,
   getPublicAiSettings,
   loadEnvLocal,
   streamChatCompletion,
+  toPublicProvider,
+  updateProvider,
 } from './ai.ts';
 import type { BookBundleV1, IntentTag, LibraryBackupV1, ServerNetworkSettings } from '../shared/types.ts';
 
@@ -577,7 +584,9 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
         const surroundingContext = db.getSurroundingContext(book.id, para.globalIndex, 2);
         const memories = db.listMemories();
         const glossary = db.listGlossary(book.id);
-        const cfg = getEffectiveAiConfig(db, envDefaults);
+        const requestedProviderId =
+          typeof body.providerId === 'string' && body.providerId.trim() ? body.providerId.trim() : undefined;
+        const cfg = getEffectiveAiConfig(db, envDefaults, requestedProviderId);
         const activeModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : cfg.model;
 
         const systemPrompt = buildReadingSystemPrompt({
@@ -608,6 +617,7 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
 
         try {
           const reply = await streamChatCompletion({
+            protocol: cfg.protocol,
             baseUrl: cfg.baseUrl,
             apiKey: cfg.apiKey,
             model: activeModel,
@@ -652,36 +662,89 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
         return sendJson(res, ok ? 200 : 404, { ok });
       }
 
-      // Settings & Models
+      // AI Providers Management (Multi-provider presets + OpenAI & native Gemini protocols)
+      if (pathname === '/api/providers' && method === 'GET') {
+        const state = ensureProviders(db, envDefaults);
+        return sendJson(res, 200, {
+          providers: state.providers.map(toPublicProvider),
+          activeProviderId: state.activeProviderId,
+          systemPromptExtra: db.getSetting('ai_system_prompt_extra') || '',
+        });
+      }
+      if (pathname === '/api/providers' && method === 'POST') {
+        const body = await readJsonBody(req);
+        if (!body.baseUrl) return sendJson(res, 400, { error: 'Base URL 不能为空' });
+        const created = createProvider(db, envDefaults, {
+          name: String(body.name || ''),
+          protocol: body.protocol === 'gemini' ? 'gemini' : 'openai',
+          baseUrl: String(body.baseUrl),
+          apiKey: typeof body.apiKey === 'string' ? body.apiKey : '',
+          model: String(body.model || ''),
+          activate: body.activate !== false,
+        });
+        return sendJson(res, 201, created);
+      }
+      const provActivateMatch = pathname.match(/^\/api\/providers\/([^/]+)\/activate$/);
+      if (provActivateMatch && method === 'POST') {
+        const resAct = activateProvider(db, envDefaults, provActivateMatch[1]);
+        if (!resAct) return sendJson(res, 404, { error: '提供商不存在' });
+        return sendJson(res, 200, {
+          providers: resAct.providers,
+          activeProviderId: resAct.activeProviderId,
+          settings: getPublicAiSettings(db, envDefaults),
+        });
+      }
+      const provTestMatch = pathname.match(/^\/api\/providers\/([^/]+)\/test$/);
+      if (provTestMatch && method === 'POST') {
+        const state = ensureProviders(db, envDefaults);
+        const found = state.providers.find((p) => p.id === provTestMatch[1]);
+        if (!found) return sendJson(res, 404, { error: '提供商不存在' });
+        const t0 = Date.now();
+        const result = await fetchProviderModels(found);
+        return sendJson(res, 200, { ...result, latencyMs: Date.now() - t0 });
+      }
+      const provMatch = pathname.match(/^\/api\/providers\/([^/]+)$/);
+      if (provMatch && method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const updated = updateProvider(db, envDefaults, provMatch[1], {
+          name: typeof body.name === 'string' ? body.name : undefined,
+          protocol: body.protocol === 'gemini' || body.protocol === 'openai' ? body.protocol : undefined,
+          baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
+          apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+          clearApiKey: Boolean(body.clearApiKey),
+          model: typeof body.model === 'string' ? body.model : undefined,
+        });
+        if (!updated) return sendJson(res, 404, { error: '提供商不存在' });
+        return sendJson(res, 200, updated);
+      }
+      if (provMatch && method === 'DELETE') {
+        const deleted = deleteProvider(db, envDefaults, provMatch[1]);
+        if (!deleted) return sendJson(res, 404, { error: '提供商不存在' });
+        return sendJson(res, 200, deleted);
+      }
+
+      // Settings & Models (fully synced with active provider)
       if (pathname === '/api/settings' && method === 'GET') {
         return sendJson(res, 200, { settings: getPublicAiSettings(db, envDefaults) });
       }
       if (pathname === '/api/settings' && method === 'PUT') {
         const body = await readJsonBody(req);
-        if (typeof body.baseUrl === 'string' && body.baseUrl.trim()) {
-          db.setSetting('ai_base_url', body.baseUrl.trim());
-        }
-        if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
-          db.setSetting('ai_api_key', body.apiKey.trim());
-        }
-        if (typeof body.model === 'string' && body.model.trim()) {
-          db.setSetting('ai_model', body.model.trim());
-        }
+        const state = ensureProviders(db, envDefaults);
+        updateProvider(db, envDefaults, state.activeProviderId, {
+          baseUrl: typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : undefined,
+          apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined,
+          model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
+        });
         if (typeof body.systemPromptExtra === 'string') {
           db.setSetting('ai_system_prompt_extra', body.systemPromptExtra);
         }
         return sendJson(res, 200, { settings: getPublicAiSettings(db, envDefaults) });
       }
       if (pathname === '/api/models' && method === 'GET') {
-        const cfg = getEffectiveAiConfig(db, envDefaults);
-        if (!cfg.apiKey) return sendJson(res, 200, { models: [cfg.model] });
-        const r = await fetch(`${cfg.baseUrl}/models`, {
-          headers: { Authorization: `Bearer ${cfg.apiKey}` },
-        });
-        if (!r.ok) return sendJson(res, 200, { models: [cfg.model] });
-        const j: any = await r.json();
-        const models = Array.isArray(j?.data) ? j.data.map((m: any) => String(m.id)) : [cfg.model];
-        return sendJson(res, 200, { models });
+        const providerId = url.searchParams.get('providerId') || undefined;
+        const cfg = getEffectiveAiConfig(db, envDefaults, providerId);
+        const fetched = await fetchProviderModels(cfg);
+        return sendJson(res, 200, { models: fetched.models, ok: fetched.ok, error: fetched.error });
       }
 
       // Serve static frontend in production

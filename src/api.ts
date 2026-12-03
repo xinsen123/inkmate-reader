@@ -1,4 +1,5 @@
 import type {
+  AiProtocol,
   AiSettings,
   AlignedCandidate,
   AnnotationLink,
@@ -8,6 +9,7 @@ import type {
   GlossaryTerm,
   IntentTag,
   Paragraph,
+  PublicAiProvider,
   QuickPromptItem,
   ReadingMemory,
   ServerNetworkSettings,
@@ -173,6 +175,7 @@ export const api = {
   streamThreadChat: async (params: {
     threadId: string;
     prompt: string;
+    providerId?: string;
     model?: string;
     signal: AbortSignal;
     onDelta: (delta: string) => void;
@@ -181,7 +184,7 @@ export const api = {
     const res = await fetch(`/api/threads/${params.threadId}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: params.prompt, model: params.model }),
+      body: JSON.stringify({ prompt: params.prompt, providerId: params.providerId, model: params.model }),
       signal: params.signal,
     });
     if (!res.ok) {
@@ -228,7 +231,68 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }).then((r) => r.settings),
-  listModels: () => jsonFetch<{ models: string[] }>('/api/models').then((r) => r.models),
+  listModels: (providerId?: string) =>
+    jsonFetch<{ models: string[]; ok?: boolean; error?: string }>(
+      `/api/models${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`
+    ).then((r) => r.models),
+
+  listProviders: () =>
+    jsonFetch<{
+      providers: PublicAiProvider[];
+      activeProviderId: string;
+      systemPromptExtra: string;
+    }>('/api/providers'),
+  createProvider: (input: {
+    name: string;
+    protocol: AiProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    model: string;
+    activate?: boolean;
+  }) =>
+    jsonFetch<{
+      provider: PublicAiProvider;
+      providers: PublicAiProvider[];
+      activeProviderId: string;
+    }>('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateProvider: (
+    id: string,
+    patch: {
+      name?: string;
+      protocol?: AiProtocol;
+      baseUrl?: string;
+      apiKey?: string;
+      clearApiKey?: boolean;
+      model?: string;
+    }
+  ) =>
+    jsonFetch<{
+      provider: PublicAiProvider;
+      providers: PublicAiProvider[];
+      activeProviderId: string;
+    }>(`/api/providers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteProvider: (id: string) =>
+    jsonFetch<{ providers: PublicAiProvider[]; activeProviderId: string }>(
+      `/api/providers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  activateProvider: (id: string) =>
+    jsonFetch<{
+      providers: PublicAiProvider[];
+      activeProviderId: string;
+      settings: AiSettings;
+    }>(`/api/providers/${encodeURIComponent(id)}/activate`, { method: 'POST' }),
+  testProvider: (id: string) =>
+    jsonFetch<{ ok: boolean; models: string[]; error?: string; latencyMs: number }>(
+      `/api/providers/${encodeURIComponent(id)}/test`,
+      { method: 'POST' }
+    ),
 
   getNetworkSettings: () => jsonFetch<{ network: ServerNetworkSettings }>('/api/network').then((r) => r.network),
   saveNetworkSettings: (lanEnabled: boolean) =>

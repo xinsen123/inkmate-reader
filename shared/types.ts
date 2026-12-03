@@ -158,12 +158,35 @@ export interface ReadingMemory {
   updatedAt: string;
 }
 
+export type AiProtocol = 'openai' | 'gemini';
+
+export interface AiProviderRecord {
+  id: string;
+  name: string;
+  protocol: AiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface PublicAiProvider {
+  id: string;
+  name: string;
+  protocol: AiProtocol;
+  baseUrl: string;
+  apiKeyMasked: string;
+  hasApiKey: boolean;
+  model: string;
+}
+
 export interface AiSettings {
   baseUrl: string;
   apiKeyMasked: string;
   hasApiKey: boolean;
   model: string;
   systemPromptExtra: string;
+  activeProviderId?: string;
+  providers?: PublicAiProvider[];
 }
 
 export interface TypographyConfig {

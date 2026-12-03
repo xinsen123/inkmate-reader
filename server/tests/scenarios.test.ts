@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import http from 'node:http';
 import JSZip from 'jszip';
 import { createReaderServer } from '../index.ts';
+import { buildGeminiPayload } from '../ai.ts';
 
 function buildMinimalPdf(lines: string[]): Buffer {
   const escaped = lines.map((l) => l.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)'));
@@ -229,6 +231,144 @@ test('Scenario Suite: 6 formats, folders/favorites, cross-book hyperlinks, backu
     assert.equal(healthAfter.ok, true);
   } finally {
     await srv.close();
+    for (const s of ['', '-wal', '-shm']) {
+      if (fs.existsSync(tmpDb + s)) fs.unlinkSync(tmpDb + s);
+    }
+  }
+});
+
+test('Multi-provider CRUD, native Gemini SSE protocol, and backup key redaction', async () => {
+  // 1. Verify Gemini payload builder
+  const payload = buildGeminiPayload([
+    { role: 'system', content: '你是陪读伙伴' },
+    { role: 'user', content: '第一问' },
+    { role: 'assistant', content: '第一答' },
+    { role: 'user', content: '追问' },
+  ]);
+  assert.equal(payload.systemInstruction?.parts[0].text, '你是陪读伙伴');
+  assert.equal(payload.contents.length, 3);
+  assert.equal(payload.contents[1].role, 'model');
+
+  // 2. Spin up local mock Gemini native server to verify end-to-end streaming + x-goog-api-key header
+  let receivedKeyHeader = '';
+  const mockGemini = http.createServer((req, res) => {
+    receivedKeyHeader = String(req.headers['x-goog-api-key'] || '');
+    if (req.url === '/v1beta/models' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+          ],
+        })
+      );
+      return;
+    }
+    if (req.url?.includes(':streamGenerateContent') && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '内部思考', thought: true }, { text: '你好，' }] } }],
+        })}\n\n`
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Gemini 原生流式测试成功！' }] } }],
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mockGemini.listen(0, '127.0.0.1', () => resolve()));
+  const mockPort = (mockGemini.address() as any).port;
+
+  const tmpDb = path.join(os.tmpdir(), `ai-reader-providers-${Date.now()}.db`);
+  const srv = await createReaderServer({ port: 0, dbPath: tmpDb, defaultLanEnabled: false });
+  const base = `http://127.0.0.1:${srv.getPort()}`;
+
+  try {
+    // Initial auto-migrated provider exists
+    const initProv = await (await fetch(`${base}/api/providers`)).json();
+    assert.ok(initProv.providers.length >= 1);
+
+    // Add a native Gemini provider pointing to local mock
+    const addRes = await fetch(`${base}/api/providers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Google Gemini Test',
+        protocol: 'gemini',
+        baseUrl: `http://127.0.0.1:${mockPort}/v1beta`,
+        apiKey: 'AIzaTestFakeKeyNotReal123456',
+        model: 'gemini-2.5-flash',
+        activate: true,
+      }),
+    });
+    assert.equal(addRes.status, 201);
+    const added = await addRes.json();
+    assert.equal(added.provider.protocol, 'gemini');
+    assert.equal(added.provider.hasApiKey, true);
+    assert.equal(added.activeProviderId, added.provider.id);
+
+    // Test connection & model list filtering (excludes embedding models)
+    const testRes = await (await fetch(`${base}/api/providers/${added.provider.id}/test`, { method: 'POST' })).json();
+    assert.equal(testRes.ok, true);
+    assert.deepEqual(testRes.models, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.equal(receivedKeyHeader, 'AIzaTestFakeKeyNotReal123456');
+
+    // Run real thread chat through native Gemini streaming SSE
+    const book = (
+      await (
+        await fetch(`${base}/api/books/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: 'demo.txt', text: '第一章\n这是测试段落。' }),
+        })
+      ).json()
+    ).book;
+    const paras = (await (await fetch(`${base}/api/books/${book.id}/chapters/0`)).json()).paragraphs;
+    const th = (
+      await (
+        await fetch(`${base}/api/threads`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bookId: book.id, paragraphId: paras[0].id, selectedText: paras[0].text, intentTag: 'explain' }),
+        })
+      ).json()
+    ).thread;
+
+    const chatText = await (
+      await fetch(`${base}/api/threads/${th.id}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: '解释一下', providerId: added.provider.id, model: 'gemini-2.5-flash' }),
+      })
+    ).text();
+    assert.match(chatText, /你好，/);
+    assert.match(chatText, /Gemini 原生流式测试成功/);
+    assert.doesNotMatch(chatText, /内部思考/);
+
+    // Verify full library backup redacts API keys inside ai_providers_json
+    const backup = await (await fetch(`${base}/api/backup/export`)).json();
+    assert.equal(backup.settings.ai_api_key, undefined);
+    const exportedProviders = JSON.parse(backup.settings.ai_providers_json || '[]');
+    assert.ok(exportedProviders.length >= 2);
+    for (const ep of exportedProviders) {
+      assert.equal(ep.apiKey, '');
+    }
+
+    // Delete added provider falls back cleanly
+    const delRes = await (await fetch(`${base}/api/providers/${added.provider.id}`, { method: 'DELETE' })).json();
+    assert.equal(delRes.providers.length, initProv.providers.length);
+  } finally {
+    await srv.close();
+    await new Promise<void>((resolve) => mockGemini.close(() => resolve()));
     for (const s of ['', '-wal', '-shm']) {
       if (fs.existsSync(tmpDb + s)) fs.unlinkSync(tmpDb + s);
     }

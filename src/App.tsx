@@ -28,6 +28,7 @@ import type {
   Book,
   ChapterSummary,
   Paragraph,
+  PublicAiProvider,
   ShortcutConfig,
   TextSpan,
   Thread,
@@ -92,7 +93,9 @@ export default function App() {
   // Navigation back-stack (for Alt+Left jump back after TOC/Search jumps)
   const [navHistory, setNavHistory] = useState<Array<{ chapterIndex: number; paraIndex: number }>>([]);
 
-  // Shared AI model state (used by inline ModelPicker in ThreadDrawer & SettingsModal)
+  // Shared AI provider & model state (used by inline switcher in ThreadDrawer & SettingsModal)
+  const [providers, setProviders] = useState<PublicAiProvider[]>([]);
+  const [activeProviderId, setActiveProviderId] = useState('');
   const [currentModel, setCurrentModel] = useState('');
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -174,13 +177,36 @@ export default function App() {
     saveShortcuts(next);
   };
 
-  const loadModelState = async () => {
+  const loadModelState = async (overrideProviderId?: string) => {
     setModelsLoading(true);
     try {
-      const s = await api.getSettings();
-      setCurrentModel(s.model);
-      const ms = await api.listModels().catch(() => [s.model]);
+      const pRes = await api.listProviders();
+      setProviders(pRes.providers);
+      const targetId = overrideProviderId || pRes.activeProviderId;
+      setActiveProviderId(targetId);
+      const active = pRes.providers.find((p) => p.id === targetId) || pRes.providers[0];
+      if (active) {
+        setCurrentModel(active.model);
+        const ms = await api.listModels(active.id).catch(() => (active.model ? [active.model] : []));
+        setAvailableModels(ms);
+      }
+    } finally {
+      setModelsLoading(false);
+    }
+  };
+
+  const handleQuickProviderChange = async (providerId: string) => {
+    if (!providerId) return;
+    setModelsLoading(true);
+    try {
+      const res = await api.activateProvider(providerId);
+      setProviders(res.providers);
+      setActiveProviderId(res.activeProviderId);
+      setCurrentModel(res.settings.model);
+      const ms = await api.listModels(res.activeProviderId).catch(() => [res.settings.model]);
       setAvailableModels(ms);
+      const picked = res.providers.find((p) => p.id === res.activeProviderId);
+      if (picked) showToast(`已切换至 ${picked.name} (${res.settings.model || '请选模型'})`);
     } finally {
       setModelsLoading(false);
     }
@@ -188,7 +214,9 @@ export default function App() {
 
   const handleQuickModelChange = (nextModel: string) => {
     setCurrentModel(nextModel);
-    if (nextModel.trim()) {
+    if (nextModel.trim() && activeProviderId) {
+      void api.updateProvider(activeProviderId, { model: nextModel.trim() }).catch(() => {});
+    } else if (nextModel.trim()) {
       void api.saveSettings({ model: nextModel.trim() }).catch(() => {});
     }
   };
@@ -1407,14 +1435,17 @@ export default function App() {
                 threads={paraThreads}
                 activeThreadId={activeThreadId}
                 width={drawerWidth}
+                providers={providers}
+                activeProviderId={activeProviderId}
                 currentModel={currentModel}
                 availableModels={availableModels}
                 modelsLoading={modelsLoading}
                 pendingExternalLink={pendingExternalLink}
                 onClearPendingLink={() => setPendingExternalLink(null)}
                 onOpenBookRef={(lk, target) => void handleOpenBookRef(lk, target)}
+                onProviderChange={(pid) => void handleQuickProviderChange(pid)}
                 onModelChange={handleQuickModelChange}
-                onRefreshModels={() => void loadModelState()}
+                onRefreshModels={() => void loadModelState(activeProviderId)}
                 onOpenAiSettings={() => setSettingsModalTab('ai')}
                 onNotify={showToast}
                 onSelectThread={(id) => {
@@ -1453,6 +1484,8 @@ export default function App() {
           shortcuts={shortcuts}
           onShortcutsChange={updateShortcuts}
           onSettingsSaved={(s, ms) => {
+            if (s.providers) setProviders(s.providers);
+            if (s.activeProviderId) setActiveProviderId(s.activeProviderId);
             setCurrentModel(s.model);
             setAvailableModels(ms);
           }}

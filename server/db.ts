@@ -1193,6 +1193,18 @@ export class ReaderDB {
     const settings = this.listSettings();
     if (!includeApiKey) {
       delete settings.ai_api_key;
+      if (settings.ai_providers_json) {
+        try {
+          const arr = JSON.parse(settings.ai_providers_json);
+          if (Array.isArray(arr)) {
+            settings.ai_providers_json = JSON.stringify(
+              arr.map((p: any) => ({ ...p, apiKey: '' }))
+            );
+          }
+        } catch {
+          delete settings.ai_providers_json;
+        }
+      }
     }
 
     return {

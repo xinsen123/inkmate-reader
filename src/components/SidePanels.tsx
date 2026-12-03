@@ -22,7 +22,7 @@ import {
 import type { AiSettings, ReadingMemory, ServerNetworkSettings, ShortcutConfig, Thread } from '../../shared/types';
 import { api } from '../api';
 import { getIntentLabel } from './ThreadDrawer';
-import { ModelPicker } from './ModelPicker';
+import { ProviderSettingsTab } from './ProviderSettingsTab';
 import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_LABELS,
@@ -302,7 +302,7 @@ export const MemoryModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   );
 };
 
-/* ---------- 3. AI 接口与数据/局域网/快捷键设置面板 ---------- */
+/* ---------- 3. AI 提供商与数据/局域网/快捷键设置面板 ---------- */
 export const SettingsModal: React.FC<{
   initialTab?: 'ai' | 'data' | 'shortcuts';
   shortcuts: ShortcutConfig;
@@ -312,14 +312,6 @@ export const SettingsModal: React.FC<{
   onDataChanged?: () => Promise<void>;
 }> = ({ initialTab = 'ai', shortcuts, onShortcutsChange, onSettingsSaved, onClose, onDataChanged }) => {
   const [tab, setTab] = useState<'ai' | 'data' | 'shortcuts'>(initialTab);
-  const [settings, setSettings] = useState<AiSettings | null>(null);
-  const [baseUrl, setBaseUrl] = useState('');
-  const [apiKey, setApiKey] = useState('');
-  const [model, setModel] = useState('');
-  const [extra, setExtra] = useState('');
-  const [models, setModels] = useState<string[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
-  const [saved, setSaved] = useState(false);
   const [recordingKey, setRecordingKey] = useState<keyof ShortcutConfig | null>(null);
 
   // Network & backup states
@@ -332,30 +324,11 @@ export const SettingsModal: React.FC<{
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
-  const fetchModels = async (fallbackModel?: string): Promise<string[]> => {
-    setModelsLoading(true);
-    try {
-      const ms = await api.listModels().catch(() => (fallbackModel ? [fallbackModel] : []));
-      setModels(ms);
-      return ms;
-    } finally {
-      setModelsLoading(false);
-    }
-  };
-
   useEffect(() => {
-    void (async () => {
-      const [s, net] = await Promise.all([
-        api.getSettings(),
-        api.getNetworkSettings().catch(() => null),
-      ]);
-      setSettings(s);
-      setBaseUrl(s.baseUrl);
-      setModel(s.model);
-      setExtra(s.systemPromptExtra);
-      if (net) setNetwork(net);
-      await fetchModels(s.model);
-    })();
+    void api
+      .getNetworkSettings()
+      .then((net) => setNetwork(net))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -375,21 +348,6 @@ export const SettingsModal: React.FC<{
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [recordingKey, shortcuts, onShortcutsChange]);
-
-  const handleSave = async () => {
-    const s = await api.saveSettings({
-      baseUrl,
-      apiKey: apiKey.trim() || undefined,
-      model,
-      systemPromptExtra: extra,
-    });
-    setSettings(s);
-    setApiKey('');
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1800);
-    const ms = await fetchModels(s.model);
-    onSettingsSaved?.(s, ms);
-  };
 
   const handleToggleLan = async () => {
     if (!network || lanSaving) return;
@@ -484,81 +442,7 @@ export const SettingsModal: React.FC<{
 
         <div className="flex-1 overflow-y-auto p-5 space-y-4 text-sm">
           {tab === 'ai' ? (
-            <>
-              <div>
-                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                  OpenAI-Compatible Base URL
-                </label>
-                <input
-                  value={baseUrl}
-                  spellCheck={false}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border bg-transparent outline-none text-xs"
-                  style={{ borderColor: 'var(--border-color)' }}
-                />
-              </div>
-              <div>
-                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                  API Key {settings?.hasApiKey ? `（当前：${settings.apiKeyMasked}，留空不改）` : '（未配置）'}
-                </label>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="输入新 Key 覆盖 .env.local"
-                  className="w-full px-3 py-2 rounded-lg border bg-transparent outline-none text-xs"
-                  style={{ borderColor: 'var(--border-color)' }}
-                />
-              </div>
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                    默认模型（已拉取 {models.length} 个可用模型，也可在提问框内随时切换）
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => void fetchModels(model)}
-                    disabled={modelsLoading}
-                    className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer disabled:opacity-40"
-                    style={{ color: 'var(--accent)', backgroundColor: 'var(--accent-soft)' }}
-                    title="重新拉取可用模型列表"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${modelsLoading ? 'animate-spin' : ''}`} />
-                    刷新
-                  </button>
-                </div>
-                <ModelPicker
-                  value={model}
-                  models={models}
-                  loading={modelsLoading}
-                  placement="down"
-                  onChange={setModel}
-                />
-              </div>
-              <div>
-                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                  附加陪读系统提示词（可选）
-                </label>
-                <textarea
-                  value={extra}
-                  onChange={(e) => setExtra(e.target.value)}
-                  rows={3}
-                  placeholder="例如：优先用简洁中文回答，涉及哲学概念请附英文原词…"
-                  className="w-full px-3 py-2 rounded-lg border bg-transparent outline-none text-xs resize-none"
-                  style={{ borderColor: 'var(--border-color)' }}
-                />
-              </div>
-              <div className="flex justify-end pt-1">
-                <button
-                  onClick={() => void handleSave()}
-                  className="px-4 py-2 rounded-lg text-xs text-white flex items-center gap-1.5 cursor-pointer"
-                  style={{ backgroundColor: 'var(--accent)' }}
-                >
-                  {saved && <Check className="w-3.5 h-3.5" />}
-                  {saved ? '已保存' : '保存设置'}
-                </button>
-              </div>
-            </>
+            <ProviderSettingsTab onSynced={onSettingsSaved} />
           ) : tab === 'data' ? (
             <>
               {/* LAN access section */}

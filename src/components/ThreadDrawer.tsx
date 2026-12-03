@@ -32,6 +32,7 @@ import type {
   ChapterSummary,
   IntentTag,
   Paragraph,
+  PublicAiProvider,
   QuickPromptItem,
   TextSpan,
   Thread,
@@ -96,12 +97,15 @@ interface ThreadDrawerProps {
   threads: Thread[];
   activeThreadId: string | null;
   width: number;
+  providers: PublicAiProvider[];
+  activeProviderId: string;
   currentModel: string;
   availableModels: string[];
   modelsLoading: boolean;
   pendingExternalLink: AnnotationLink | null;
   onClearPendingLink: () => void;
   onOpenBookRef: (link: AnnotationLink, target: 'split' | 'main') => void;
+  onProviderChange: (providerId: string) => void;
   onModelChange: (model: string) => void;
   onRefreshModels: () => void;
   onOpenAiSettings: () => void;
@@ -125,12 +129,15 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   threads,
   activeThreadId,
   width,
+  providers,
+  activeProviderId,
   currentModel,
   availableModels,
   modelsLoading,
   pendingExternalLink,
   onClearPendingLink,
   onOpenBookRef,
+  onProviderChange,
   onModelChange,
   onRefreshModels,
   onOpenAiSettings,
@@ -434,6 +441,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
       await api.streamThreadChat({
         threadId,
         prompt,
+        providerId: activeProviderId || undefined,
         model: currentModel.trim() || undefined,
         signal: ac.signal,
         onDelta: (d) => setStreamText((prev) => prev + d),
@@ -1350,9 +1358,28 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
               style={{ color: isDefaultPrefill ? 'var(--text-muted)' : 'var(--text-main)' }}
             />
 
-            {/* Inline bottom toolbar: Model selector + Gear button + Send */}
-            <div className="flex items-center justify-between gap-2 pt-1 border-t" style={{ borderColor: 'var(--border-color)' }}>
-              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            {/* Inline bottom toolbar: Provider switcher + Model selector + Gear button + Send */}
+            <div className="flex items-center justify-between gap-1.5 pt-1 border-t" style={{ borderColor: 'var(--border-color)' }}>
+              <div className="flex items-center gap-1 min-w-0 flex-1">
+                {providers.length > 0 && (
+                  <select
+                    value={activeProviderId}
+                    onChange={(e) => onProviderChange(e.target.value)}
+                    className="h-7 px-1.5 rounded-lg border text-[11px] max-w-[110px] truncate outline-none shrink-0 cursor-pointer"
+                    style={{
+                      borderColor: 'var(--border-color)',
+                      backgroundColor: 'var(--bg-surface)',
+                      color: 'var(--text-main)',
+                    }}
+                    title="快速切换 AI 提供商（可在右侧齿轮中新增 Gemini 等预设）"
+                  >
+                    {providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <ModelPicker
                   value={currentModel}
                   models={availableModels}
@@ -1368,7 +1395,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
                   onClick={onOpenAiSettings}
                   className="p-1.5 rounded-lg border hover:opacity-80 cursor-pointer shrink-0"
                   style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
-                  title="打开 AI 接口与系统提示词设置"
+                  title="管理 AI 提供商（添加 Gemini / DeepSeek / 自定义中转等）"
                 >
                   <Settings className="w-3.5 h-3.5" />
                 </button>
