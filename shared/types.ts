@@ -11,6 +11,14 @@ export interface TextSpan {
   end: number;
 }
 
+export interface PdfRect {
+  page: number; // 1-based page number
+  x: number;    // normalized 0..1
+  y: number;    // normalized 0..1
+  w: number;    // normalized 0..1
+  h: number;    // normalized 0..1
+}
+
 export interface AnnotationLink {
   id: string;
   kind: 'url' | 'book_ref';
@@ -58,6 +66,8 @@ export interface Book {
   language: string;
   folder: string;
   isFavorite: boolean;
+  hasAsset?: boolean;
+  pageCount?: number;
   pairedBookId: string | null;
   totalChapters: number;
   totalParagraphs: number;
@@ -130,6 +140,8 @@ export interface Thread {
   selectionEnd: number | null;
   spans?: TextSpan[];
   links?: AnnotationLink[];
+  imageDataUrl?: string | null;
+  pdfRect?: PdfRect | null;
   intentTag: IntentTag;
   originalExcerpt: string | null;
   messages: ThreadMessage[];
@@ -240,6 +252,8 @@ export interface BookBundleV1 {
     selectionEnd?: number | null;
     spans?: Array<{ paraIndex: number; start: number; end: number }>;
     links?: AnnotationLink[];
+    imageDataUrl?: string | null;
+    pdfRect?: PdfRect | null;
     intentTag: IntentTag;
     originalExcerpt: string | null;
     createdAt: string;

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Columns2, Link2, X } from 'lucide-react';
 import type { AnnotationLink, Book, ChapterSummary, Paragraph, TypographyConfig } from '../../shared/types';
 import { api } from '../api';
+import { hasMathSyntax, renderPlainTextWithMath } from '../utils/markdown';
 
 interface SplitReaderPaneProps {
   books: Book[];
@@ -174,7 +175,7 @@ export const SplitReaderPane: React.FC<SplitReaderPaneProps> = ({
                   className={`group relative rounded-lg px-2.5 py-1.5 transition-colors ${flashId === p.id ? 'para-flash' : ''}`}
                 >
                   <div
-                    className={typography.fontFamily === 'serif' ? 'reading-serif' : ''}
+                    className={`${typography.fontFamily === 'serif' ? 'reading-serif' : ''} reading-math`}
                     style={
                       p.kind === 'heading'
                         ? { fontSize: `${typography.fontSize + 1}px`, fontWeight: 700, lineHeight: 1.5 }
@@ -190,7 +191,11 @@ export const SplitReaderPane: React.FC<SplitReaderPaneProps> = ({
                           : { fontSize: `${typography.fontSize}px`, lineHeight: typography.lineHeight }
                     }
                   >
-                    {p.text}
+                    {hasMathSyntax(p.text) ? (
+                      <span dangerouslySetInnerHTML={{ __html: renderPlainTextWithMath(p.text) }} />
+                    ) : (
+                      p.text
+                    )}
                   </div>
                   {canAttachLink && onAttachParagraphLink && curBook && (
                     <button

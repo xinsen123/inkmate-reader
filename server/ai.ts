@@ -326,12 +326,36 @@ export async function fetchProviderModels(provider: {
   }
 }
 
+export interface ChatImageAttachment {
+  mimeType: string;
+  data: string; // raw base64 without data: prefix
+  dataUrl: string;
+}
+
+export interface ChatMessageInput {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+  images?: ChatImageAttachment[];
+}
+
+export function parseImageDataUrl(dataUrl?: string | null): ChatImageAttachment | null {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const trimmed = dataUrl.trim();
+  const match = trimmed.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const data = match[2].replace(/\s+/g, '');
+  if (!data) return null;
+  return { mimeType, data, dataUrl: `data:${mimeType};base64,${data}` };
+}
+
 export function buildReadingSystemPrompt(params: {
   bookTitle: string;
   author: string;
   surroundingContext: string;
   selectedText: string;
   originalExcerpt?: string | null;
+  hasImageAttachment?: boolean;
   memories: ReadingMemory[];
   glossary?: GlossaryTerm[];
   extraPrompt?: string;
@@ -355,6 +379,10 @@ export function buildReadingSystemPrompt(params: {
     ? `\n\n## 自动匹配的原著对应片段\n${params.originalExcerpt}`
     : '';
 
+  const imgHint = params.hasImageAttachment
+    ? `\n\n## 图像/公式框选说明\n读者在原版 PDF 页面上框选并附带了公式或图表截图。请仔细辨识图片中的数学公式、符号上下标与推导步骤，先准确转写核心公式，再结合上下文做清晰推导与直觉阐释。`
+    : '';
+
   const extra = params.extraPrompt?.trim() ? `\n\n## 额外设定\n${params.extraPrompt.trim()}` : '';
 
   return `你是一位博学、清晰、有思辨力的中文深度陪读伙伴，正在陪读者共读《${params.bookTitle}》（作者：${params.author}）。
@@ -363,26 +391,31 @@ export function buildReadingSystemPrompt(params: {
 1. **直击重点，把晦涩讲透**：先用清晰自然的话理顺选中句段的论证逻辑、隐含前提或核心概念，不空泛复述原文。
 2. **补齐背景与知识网络**：遇到社科/历史/理工概念，适度补充时代背景、学术脉络或同类理论对比，帮读者把孤点连成网。
 3. **对照原著核译**：若提供了原著对应片段，明确指出译本哪里传神、哪里存在歧义/漏译/生硬，并给出更贴近原意的理解。
-4. **控制篇幅、适配段内评论阅读**：优先用短段、要点和加粗组织回答，既深刻又不啰嗦。
+4. **数学公式与符号规范**：涉及数学定理、公式或推导时，一律使用标准 LaTeX 语法排版（行内公式用 \`$...$\`，独立居中公式用 \`$$...$$\`），并解释关键符号的含义与直观意义。
+5. **控制篇幅、适配段内评论阅读**：优先用短段、要点和加粗组织回答，既深刻又不啰嗦。
 
 ## 当前书页上下文
 ${params.surroundingContext}
 
 ## 读者选中的句段
-> ${params.selectedText}${origBlock}${glossaryBlock}${memBlock}${extra}`;
+> ${params.selectedText}${imgHint}${origBlock}${glossaryBlock}${memBlock}${extra}`;
 }
 
+export type GeminiPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
 /**
- * Pure helper to convert OpenAI-style chat messages into Google Gemini native generateContent payload.
+ * Pure helper to convert multimodal chat messages into Google Gemini native generateContent payload.
  */
 export function buildGeminiPayload(
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  messages: ChatMessageInput[]
 ): {
   systemInstruction?: { parts: Array<{ text: string }> };
-  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }>;
 } {
   const systemParts: string[] = [];
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  const contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> = [];
 
   for (const m of messages) {
     if (m.role === 'system') {
@@ -390,11 +423,22 @@ export function buildGeminiPayload(
       continue;
     }
     const role: 'user' | 'model' = m.role === 'assistant' ? 'model' : 'user';
+    const parts: GeminiPart[] = [];
+    if (m.content) parts.push({ text: m.content });
+    if (role === 'user' && Array.isArray(m.images)) {
+      for (const img of m.images) {
+        if (img.mimeType && img.data) {
+          parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+        }
+      }
+    }
+    if (parts.length === 0) continue;
+
     const prev = contents[contents.length - 1];
     if (prev && prev.role === role) {
-      prev.parts.push({ text: m.content });
+      prev.parts.push(...parts);
     } else {
-      contents.push({ role, parts: [{ text: m.content }] });
+      contents.push({ role, parts });
     }
   }
 
@@ -406,13 +450,45 @@ export function buildGeminiPayload(
   };
 }
 
+/**
+ * Pure helper to convert multimodal chat messages into OpenAI-compatible Vision messages.
+ * Keeps plain string content for text-only messages for maximum compatibility with text-only endpoints.
+ */
+export function buildOpenAiPayloadMessages(
+  messages: ChatMessageInput[]
+): Array<{
+  role: 'system' | 'user' | 'assistant';
+  content:
+    | string
+    | Array<
+        | { type: 'text'; text: string }
+        | { type: 'image_url'; image_url: { url: string } }
+      >;
+}> {
+  return messages.map((m) => {
+    if (m.role === 'user' && Array.isArray(m.images) && m.images.length > 0) {
+      return {
+        role: 'user',
+        content: [
+          { type: 'text', text: m.content },
+          ...m.images.map((img) => ({
+            type: 'image_url' as const,
+            image_url: { url: img.dataUrl },
+          })),
+        ],
+      };
+    }
+    return { role: m.role, content: m.content };
+  });
+}
+
 export async function streamChatCompletion(params: {
   protocol?: AiProtocol;
   baseUrl: string;
   apiKey: string;
   model: string;
   sessionId?: string;
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  messages: ChatMessageInput[];
   signal: AbortSignal;
   onToken: (delta: string) => void;
 }): Promise<string> {
@@ -493,7 +569,7 @@ export async function streamChatCompletion(params: {
     headers,
     body: JSON.stringify({
       model: params.model,
-      messages: params.messages,
+      messages: buildOpenAiPayloadMessages(params.messages),
       stream: true,
     }),
     signal: params.signal,

@@ -168,3 +168,31 @@ body,
   width: 2px;
   left: 1.5px;
 }
+
+/* KaTeX mathematical formula layout & responsive scrolling */
+.katex-block-wrap {
+  margin: 0.65em 0;
+  padding: 0.35em 0.5em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  border-radius: 8px;
+}
+.katex-block-wrap .katex-display {
+  margin: 0.15em 0;
+}
+.katex {
+  font-size: 1.04em;
+  color: inherit;
+}
+.md-body .katex-display,
+.reading-math .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.15em 0;
+}
+.katex-fallback {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  color: var(--accent);
+}

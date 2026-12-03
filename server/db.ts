@@ -14,6 +14,7 @@ import type {
   LibraryBackupV1,
   Paragraph,
   ParagraphAnnotation,
+  PdfRect,
   QuickPromptItem,
   ReadingMemory,
   TextSpan,
@@ -52,11 +53,49 @@ export const DEFAULT_QUICK_PROMPTS: QuickPromptItem[] = [
 import type { ParsedBook } from './parsers.ts';
 import type { SearchableParagraph } from './aligner.ts';
 
+const MAX_IMAGE_DATA_URL_LEN = 4 * 1024 * 1024; // 4MB safety cap
+
+function sanitizeImageDataUrl(val?: string | null): string | null {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed.startsWith('data:image/')) return null;
+  if (trimmed.length > MAX_IMAGE_DATA_URL_LEN) {
+    throw new Error('截图体积过大（超过 4MB 限制），请缩小框选范围');
+  }
+  return trimmed;
+}
+
+function sanitizePdfRect(rect?: PdfRect | null): PdfRect | null {
+  if (!rect || typeof rect !== 'object') return null;
+  const page = Number(rect.page);
+  const x = Number(rect.x);
+  const y = Number(rect.y);
+  const w = Number(rect.w);
+  const h = Number(rect.h);
+  if (!Number.isFinite(page) || page < 1) return null;
+  if (![x, y, w, h].every((v) => Number.isFinite(v))) return null;
+  return {
+    page: Math.floor(page),
+    x: Math.max(0, Math.min(1, x)),
+    y: Math.max(0, Math.min(1, y)),
+    w: Math.max(0.002, Math.min(1, w)),
+    h: Math.max(0.002, Math.min(1, h)),
+  };
+}
+
 export class ReaderDB {
   private db: DatabaseSync;
+  private assetsDir: string | null;
+  private memAssets = new Map<string, { buffer: Buffer; mimeType: string }>();
 
   constructor(dbPath: string) {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    if (dbPath !== ':memory:') {
+      const resolved = path.resolve(dbPath);
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      this.assetsDir = path.join(path.dirname(resolved), 'assets');
+    } else {
+      this.assetsDir = null;
+    }
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
@@ -85,6 +124,12 @@ export class ReaderDB {
     if (!names.has('links_json')) {
       this.db.exec(`ALTER TABLE threads ADD COLUMN links_json TEXT;`);
     }
+    if (!names.has('image_data_url')) {
+      this.db.exec(`ALTER TABLE threads ADD COLUMN image_data_url TEXT;`);
+    }
+    if (!names.has('pdf_rect_json')) {
+      this.db.exec(`ALTER TABLE threads ADD COLUMN pdf_rect_json TEXT;`);
+    }
     const bookCols = this.db.prepare(`PRAGMA table_info(books)`).all() as Array<{ name: string }>;
     const bookColNames = new Set(bookCols.map((c) => c.name));
     if (!bookColNames.has('folder')) {
@@ -92,6 +137,12 @@ export class ReaderDB {
     }
     if (!bookColNames.has('is_favorite')) {
       this.db.exec(`ALTER TABLE books ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!bookColNames.has('asset_path')) {
+      this.db.exec(`ALTER TABLE books ADD COLUMN asset_path TEXT NOT NULL DEFAULT '';`);
+    }
+    if (!bookColNames.has('page_count')) {
+      this.db.exec(`ALTER TABLE books ADD COLUMN page_count INTEGER NOT NULL DEFAULT 0;`);
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS book_glossary (
@@ -208,10 +259,21 @@ export class ReaderDB {
     try {
       this.db
         .prepare(
-          `INSERT INTO books (id, title, author, format, language, paired_book_id, total_chapters, total_paragraphs, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`
+          `INSERT INTO books (id, title, author, format, language, paired_book_id, total_chapters, total_paragraphs, page_count, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
         )
-        .run(id, parsed.title, parsed.author, parsed.format, parsed.language, totalChapters, totalParagraphs, now, now);
+        .run(
+          id,
+          parsed.title,
+          parsed.author,
+          parsed.format,
+          parsed.language,
+          totalChapters,
+          totalParagraphs,
+          parsed.pageCount ?? 0,
+          now,
+          now
+        );
 
       const insChap = this.db.prepare(
         `INSERT INTO chapters (book_id, chapter_index, title, paragraph_count) VALUES (?, ?, ?, ?)`
@@ -322,8 +384,105 @@ export class ReaderDB {
     return this.saveCustomFolders(existing);
   }
 
+  saveBookAsset(bookId: string, ext: string, buffer: Buffer): string {
+    const cleanExt = ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
+    const relPath = `books/${bookId}${cleanExt}`;
+    const mimeType = cleanExt === '.pdf' ? 'application/pdf' : 'application/octet-stream';
+    if (this.assetsDir) {
+      const fullPath = path.resolve(this.assetsDir, relPath);
+      if (!fullPath.startsWith(this.assetsDir)) {
+        throw new Error('非法的资产存储路径');
+      }
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, buffer);
+    } else {
+      this.memAssets.set(relPath, { buffer: Buffer.from(buffer), mimeType });
+    }
+    this.db.prepare(`UPDATE books SET asset_path = ? WHERE id = ?`).run(relPath, bookId);
+    return relPath;
+  }
+
+  getBookAsset(
+    bookId: string
+  ): { filePath?: string; buffer?: Buffer; size: number; mimeType: string } | null {
+    const row = this.db.prepare(`SELECT asset_path, format FROM books WHERE id = ?`).get(bookId) as
+      | { asset_path?: string; format?: string }
+      | undefined;
+    const relPath = String(row?.asset_path || '').trim();
+    if (!relPath) return null;
+    const mimeType = relPath.endsWith('.pdf') || row?.format === 'pdf' ? 'application/pdf' : 'application/octet-stream';
+
+    if (this.assetsDir) {
+      const fullPath = path.resolve(this.assetsDir, relPath);
+      if (!fullPath.startsWith(this.assetsDir)) return null;
+      if (!fs.existsSync(fullPath)) return null;
+      const stat = fs.statSync(fullPath);
+      return { filePath: fullPath, size: stat.size, mimeType };
+    }
+    const mem = this.memAssets.get(relPath);
+    if (!mem) return null;
+    return { buffer: mem.buffer, size: mem.buffer.length, mimeType: mem.mimeType };
+  }
+
+  private removeAssetRelPath(relPath: string) {
+    if (!relPath) return;
+    if (this.assetsDir) {
+      const fullPath = path.resolve(this.assetsDir, relPath);
+      if (fullPath.startsWith(this.assetsDir) && fs.existsSync(fullPath)) {
+        try {
+          fs.unlinkSync(fullPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    } else {
+      this.memAssets.delete(relPath);
+    }
+  }
+
+  findAnchorParagraphForPage(bookId: string, page: number): Paragraph | null {
+    const safePage = Math.max(1, Math.floor(page));
+    // 1. Exact heading match `第 N 页`
+    const headingRow = this.db
+      .prepare(`SELECT id FROM paragraphs WHERE book_id = ? AND text = ? ORDER BY global_index ASC LIMIT 1`)
+      .get(bookId, `第 ${safePage} 页`) as { id?: number } | undefined;
+    if (headingRow?.id) return this.getParagraphById(Number(headingRow.id));
+
+    // 2. Match chapter title range `第 A–B 页` or `第 N 页`
+    const chaps = this.getChapters(bookId);
+    for (const ch of chaps) {
+      const rangeMatch = ch.title.match(/第\s*(\d+)\s*[–-]\s*(\d+)\s*页/);
+      if (rangeMatch) {
+        const s = Number(rangeMatch[1]);
+        const e = Number(rangeMatch[2]);
+        if (safePage >= s && safePage <= e) {
+          const paras = this.getChapterParagraphs(bookId, ch.chapterIndex);
+          if (paras.length > 0) return paras[0];
+        }
+      }
+      const singleMatch = ch.title.match(/第\s*(\d+)\s*页/);
+      if (singleMatch && Number(singleMatch[1]) === safePage) {
+        const paras = this.getChapterParagraphs(bookId, ch.chapterIndex);
+        if (paras.length > 0) return paras[0];
+      }
+    }
+
+    // 3. Fallback to proportional or first paragraph
+    const firstRow = this.db
+      .prepare(`SELECT id FROM paragraphs WHERE book_id = ? ORDER BY global_index ASC LIMIT 1`)
+      .get(bookId) as { id?: number } | undefined;
+    return firstRow?.id ? this.getParagraphById(Number(firstRow.id)) : null;
+  }
+
   deleteBook(id: string): boolean {
+    const row = this.db.prepare(`SELECT asset_path FROM books WHERE id = ?`).get(id) as
+      | { asset_path?: string }
+      | undefined;
+    const assetPath = String(row?.asset_path || '').trim();
     const res = this.db.prepare(`DELETE FROM books WHERE id = ?`).run(id);
+    if (Number(res.changes) > 0 && assetPath) {
+      this.removeAssetRelPath(assetPath);
+    }
     return Number(res.changes) > 0;
   }
 
@@ -521,7 +680,7 @@ export class ReaderDB {
 
   createThread(input: {
     bookId: string;
-    paragraphId: number;
+    paragraphId?: number;
     selectedText: string;
     intentTag: IntentTag;
     originalExcerpt?: string | null;
@@ -531,8 +690,16 @@ export class ReaderDB {
     selectionEnd?: number | null;
     spans?: TextSpan[] | null;
     links?: AnnotationLink[] | null;
+    imageDataUrl?: string | null;
+    pdfRect?: PdfRect | null;
   }): Thread {
-    const para = this.getParagraphById(input.paragraphId);
+    const cleanPdfRect = sanitizePdfRect(input.pdfRect);
+    const para =
+      input.paragraphId && input.paragraphId > 0
+        ? this.getParagraphById(input.paragraphId)
+        : cleanPdfRect
+          ? this.findAnchorParagraphForPage(input.bookId, cleanPdfRect.page)
+          : null;
     if (!para || para.bookId !== input.bookId) {
       throw new Error('找不到对应的段落锚点');
     }
@@ -540,10 +707,12 @@ export class ReaderDB {
     const now = new Date().toISOString();
     const kind: ThreadKind = input.kind === 'note' ? 'note' : 'ai';
     const noteContent = String(input.noteContent ?? '');
-    const selectedText = input.selectedText.trim() || para.text;
+    const selectedText =
+      input.selectedText.trim() ||
+      (cleanPdfRect ? `第 ${cleanPdfRect.page} 页公式/区域截图` : para.text);
     let selStart = input.selectionStart ?? null;
     let selEnd = input.selectionEnd ?? null;
-    if (selStart === null && selectedText && selectedText !== para.text) {
+    if (selStart === null && !cleanPdfRect && selectedText && selectedText !== para.text) {
       const idx = para.text.indexOf(selectedText);
       if (idx >= 0) {
         selStart = idx;
@@ -563,11 +732,13 @@ export class ReaderDB {
         : null;
     const linksJson =
       Array.isArray(input.links) && input.links.length > 0 ? JSON.stringify(input.links) : null;
+    const imageDataUrl = sanitizeImageDataUrl(input.imageDataUrl);
+    const pdfRectJson = cleanPdfRect ? JSON.stringify(cleanPdfRect) : null;
 
     this.db
       .prepare(
-        `INSERT INTO threads (id, book_id, chapter_index, paragraph_id, para_index, selected_text, intent_tag, original_excerpt, kind, note_content, selection_start, selection_end, spans_json, links_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO threads (id, book_id, chapter_index, paragraph_id, para_index, selected_text, intent_tag, original_excerpt, kind, note_content, selection_start, selection_end, spans_json, links_json, image_data_url, pdf_rect_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -584,6 +755,8 @@ export class ReaderDB {
         selEnd,
         spansJson,
         linksJson,
+        imageDataUrl,
+        pdfRectJson,
         now,
         now
       );
@@ -598,6 +771,8 @@ export class ReaderDB {
       intentTag?: IntentTag;
       originalExcerpt?: string | null;
       links?: AnnotationLink[];
+      imageDataUrl?: string | null;
+      pdfRect?: PdfRect | null;
     }
   ): Thread | null {
     const existing = this.getThread(id);
@@ -609,11 +784,16 @@ export class ReaderDB {
     const nextOrig = patch.originalExcerpt !== undefined ? patch.originalExcerpt : existing.originalExcerpt;
     const nextLinks = patch.links !== undefined ? patch.links : existing.links || [];
     const linksJson = nextLinks.length > 0 ? JSON.stringify(nextLinks) : null;
+    const nextImage =
+      patch.imageDataUrl !== undefined ? sanitizeImageDataUrl(patch.imageDataUrl) : (existing.imageDataUrl ?? null);
+    const nextPdfRect =
+      patch.pdfRect !== undefined ? sanitizePdfRect(patch.pdfRect) : (existing.pdfRect ?? null);
+    const pdfRectJson = nextPdfRect ? JSON.stringify(nextPdfRect) : null;
     this.db
       .prepare(
-        `UPDATE threads SET kind = ?, note_content = ?, intent_tag = ?, original_excerpt = ?, links_json = ?, updated_at = ? WHERE id = ?`
+        `UPDATE threads SET kind = ?, note_content = ?, intent_tag = ?, original_excerpt = ?, links_json = ?, image_data_url = ?, pdf_rect_json = ?, updated_at = ? WHERE id = ?`
       )
-      .run(nextKind, nextNote, nextTag, nextOrig, linksJson, now, id);
+      .run(nextKind, nextNote, nextTag, nextOrig, linksJson, nextImage, pdfRectJson, now, id);
     return this.getThread(id);
   }
 
@@ -959,6 +1139,8 @@ export class ReaderDB {
         selectionEnd: t.selectionEnd,
         spans: t.spans?.map((sp) => ({ paraIndex: sp.paraIndex, start: sp.start, end: sp.end })),
         links: t.links,
+        imageDataUrl: t.imageDataUrl ?? null,
+        pdfRect: t.pdfRect ?? null,
         intentTag: t.intentTag,
         originalExcerpt: t.originalExcerpt,
         createdAt: t.createdAt,
@@ -1033,8 +1215,8 @@ export class ReaderDB {
       }
 
       const insThread = this.db.prepare(
-        `INSERT INTO threads (id, book_id, chapter_index, paragraph_id, para_index, selected_text, intent_tag, original_excerpt, kind, note_content, selection_start, selection_end, spans_json, links_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO threads (id, book_id, chapter_index, paragraph_id, para_index, selected_text, intent_tag, original_excerpt, kind, note_content, selection_start, selection_end, spans_json, links_json, image_data_url, pdf_rect_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       const insMsg = this.db.prepare(
         `INSERT INTO messages (thread_id, role, content, created_at) VALUES (?, ?, ?, ?)`
@@ -1054,6 +1236,9 @@ export class ReaderDB {
           : null;
         const linksJson =
           Array.isArray(th.links) && th.links.length > 0 ? JSON.stringify(th.links) : null;
+        const imageDataUrl = sanitizeImageDataUrl(th.imageDataUrl);
+        const cleanRect = sanitizePdfRect(th.pdfRect);
+        const pdfRectJson = cleanRect ? JSON.stringify(cleanRect) : null;
 
         insThread.run(
           threadId,
@@ -1070,6 +1255,8 @@ export class ReaderDB {
           typeof th.selectionEnd === 'number' ? th.selectionEnd : null,
           mappedSpans && mappedSpans.length > 0 ? JSON.stringify(mappedSpans) : null,
           linksJson,
+          imageDataUrl,
+          pdfRectJson,
           th.createdAt || now,
           th.updatedAt || now
         );
@@ -1135,8 +1322,12 @@ export class ReaderDB {
           lines.push(`## ${chapTitle}`, '');
         }
         const tagLabel = th.kind === 'note' ? '笔记' : intentNames[th.intentTag] || th.intentTag;
-        lines.push(`### 第 ${th.paraIndex + 1} 段 · ${tagLabel}`, '');
+        const pageSuffix = th.pdfRect ? ` · PDF 第 ${th.pdfRect.page} 页框选` : '';
+        lines.push(`### 第 ${th.paraIndex + 1} 段 · ${tagLabel}${pageSuffix}`, '');
         lines.push(`> ${th.selectedText.replace(/\r?\n/g, '\n> ')}`, '');
+        if (th.imageDataUrl) {
+          lines.push(`*（已附带原版 PDF 公式/区域截图，完整图片保存在 .moban.json 阅读包中）*`, '');
+        }
         if (th.noteContent.trim()) {
           lines.push(`**我的笔记：**`, '', th.noteContent.trim(), '');
         }
@@ -1227,6 +1418,9 @@ export class ReaderDB {
     }
 
     if (mode === 'replace') {
+      const oldAssets = this.db
+        .prepare(`SELECT asset_path FROM books WHERE asset_path != ''`)
+        .all() as Array<{ asset_path: string }>;
       this.db.exec('BEGIN');
       try {
         this.db.exec('DELETE FROM messages; DELETE FROM threads; DELETE FROM paragraphs; DELETE FROM chapters; DELETE FROM books; DELETE FROM reading_memories;');
@@ -1234,6 +1428,9 @@ export class ReaderDB {
       } catch (err) {
         this.db.exec('ROLLBACK');
         throw err;
+      }
+      for (const a of oldAssets) {
+        this.removeAssetRelPath(a.asset_path);
       }
     }
 
@@ -1288,6 +1485,8 @@ export class ReaderDB {
     language: String(r.language),
     folder: String(r.folder || ''),
     isFavorite: Boolean(r.is_favorite),
+    hasAsset: Boolean(r.asset_path),
+    pageCount: Number(r.page_count || 0),
     pairedBookId: r.paired_book_id ? String(r.paired_book_id) : null,
     totalChapters: Number(r.total_chapters),
     totalParagraphs: Number(r.total_paragraphs),
@@ -1328,6 +1527,15 @@ export class ReaderDB {
         return Array.isArray(arr) ? (arr as AnnotationLink[]) : [];
       } catch {
         return [];
+      }
+    })(),
+    imageDataUrl: r.image_data_url ? String(r.image_data_url) : null,
+    pdfRect: (() => {
+      if (!r.pdf_rect_json) return null;
+      try {
+        return sanitizePdfRect(JSON.parse(String(r.pdf_rect_json)) as PdfRect);
+      } catch {
+        return null;
       }
     })(),
     intentTag: String(r.intent_tag) as IntentTag,

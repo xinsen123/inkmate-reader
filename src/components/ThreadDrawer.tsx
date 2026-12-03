@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { marked } from 'marked';
 import {
   ArrowUpRight,
   BookOpen,
@@ -9,9 +8,11 @@ import {
   Columns2,
   Eye,
   Globe,
+  Image as ImageIcon,
   Languages,
   Link2,
   Loader2,
+  Maximize2,
   MessageSquarePlus,
   NotebookPen,
   Pencil,
@@ -32,6 +33,7 @@ import type {
   ChapterSummary,
   IntentTag,
   Paragraph,
+  PdfRect,
   PublicAiProvider,
   QuickPromptItem,
   TextSpan,
@@ -39,7 +41,11 @@ import type {
   ThreadKind,
 } from '../../shared/types';
 import { api } from '../api';
+import { hasMathSyntax, renderMarkdownWithMath, renderPlainTextWithMath } from '../utils/markdown';
 import { ModelPicker } from './ModelPicker';
+
+const DEFAULT_FORMULA_SNIP_PROMPT =
+  '请识别截图中的数学公式、定理或图表，先用标准 LaTeX 完整写出，再逐步拆解推导过程、各符号含义以及背后的直观理解。';
 
 export const BUILTIN_INTENT_LABELS: Record<string, string> = {
   note: '读书笔记',
@@ -93,6 +99,8 @@ interface ThreadDrawerProps {
   draftSelection: string;
   draftRange: { start: number | null; end: number | null };
   draftSpans: TextSpan[];
+  draftImageDataUrl?: string | null;
+  draftPdfRect?: PdfRect | null;
   draftMode: ThreadKind;
   threads: Thread[];
   activeThreadId: string | null;
@@ -105,6 +113,7 @@ interface ThreadDrawerProps {
   pendingExternalLink: AnnotationLink | null;
   onClearPendingLink: () => void;
   onOpenBookRef: (link: AnnotationLink, target: 'split' | 'main') => void;
+  onJumpToPdfRect?: (rect: PdfRect) => void;
   onProviderChange: (providerId: string) => void;
   onModelChange: (model: string) => void;
   onRefreshModels: () => void;
@@ -125,6 +134,8 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   draftSelection,
   draftRange,
   draftSpans,
+  draftImageDataUrl,
+  draftPdfRect,
   draftMode,
   threads,
   activeThreadId,
@@ -137,6 +148,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   pendingExternalLink,
   onClearPendingLink,
   onOpenBookRef,
+  onJumpToPdfRect,
   onProviderChange,
   onModelChange,
   onRefreshModels,
@@ -187,6 +199,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   const [selectedOriginal, setSelectedOriginal] = useState<string | null>(null);
   const [alignLoading, setAlignLoading] = useState(false);
   const [expandedCandidateId, setExpandedCandidateId] = useState<number | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -196,6 +209,8 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   const activeThread = threads.find((t) => t.id === activeThreadId) || null;
   const currentKind: ThreadKind = activeThread ? activeThread.kind : draftMode;
   const activeQuickPrompt = quickPrompts.find((q) => q.id === selectedPromptId) || null;
+  const displayedImage = activeThread ? activeThread.imageDataUrl : draftImageDataUrl || null;
+  const displayedPdfRect = activeThread ? activeThread.pdfRect : draftPdfRect || null;
 
   useEffect(() => {
     void api
@@ -230,19 +245,25 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
     } else {
       setDraftLinks([]);
       setNotePreviewMode(false);
-      const first = quickPrompts[0];
-      if (first) {
-        setSelectedPromptId(first.id);
-        setInput(first.prompt);
+      if (draftImageDataUrl) {
+        setSelectedPromptId('formula_snip');
+        setInput(DEFAULT_FORMULA_SNIP_PROMPT);
         setIsDefaultPrefill(true);
       } else {
-        setSelectedPromptId('custom');
-        setInput('');
-        setIsDefaultPrefill(false);
+        const first = quickPrompts[0];
+        if (first) {
+          setSelectedPromptId(first.id);
+          setInput(first.prompt);
+          setIsDefaultPrefill(true);
+        } else {
+          setSelectedPromptId('custom');
+          setInput('');
+          setIsDefaultPrefill(false);
+        }
       }
     }
     setAddLinkMode('none');
-  }, [paragraph?.id, draftSelection, draftMode, activeThreadId]);
+  }, [paragraph?.id, draftSelection, draftImageDataUrl, draftMode, activeThreadId]);
 
   // Accept incoming paragraph citation from SplitReaderPane ("引用到笔记")
   useEffect(() => {
@@ -366,7 +387,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   };
 
   const handleSaveNote = async () => {
-    if (!paragraph || (!noteDraft.trim() && draftLinks.length === 0) || noteSaving) return;
+    if ((!paragraph && !draftPdfRect) || (!noteDraft.trim() && draftLinks.length === 0 && !draftImageDataUrl) || noteSaving) return;
     setNoteSaving(true);
     setError(null);
     try {
@@ -375,12 +396,16 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
       } else {
         const created = await api.createThread({
           bookId,
-          paragraphId: paragraph.id,
-          selectedText: draftSelection || paragraph.text,
+          paragraphId: paragraph?.id ?? 0,
+          selectedText:
+            draftSelection ||
+            (draftPdfRect ? `第 ${draftPdfRect.page} 页公式/图示框选` : paragraph?.text || ''),
           selectionStart: draftRange.start,
           selectionEnd: draftRange.end,
           spans: draftSpans.length > 0 ? draftSpans : null,
           links: draftLinks.length > 0 ? draftLinks : null,
+          imageDataUrl: draftImageDataUrl || null,
+          pdfRect: draftPdfRect || null,
           intentTag: 'note',
           kind: 'note',
           noteContent: noteDraft.trim(),
@@ -399,7 +424,10 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   };
 
   const handleSendAi = async (overridePrompt?: string) => {
-    const fallbackPrompt = activeQuickPrompt?.prompt || '';
+    const fallbackPrompt =
+      selectedPromptId === 'formula_snip'
+        ? DEFAULT_FORMULA_SNIP_PROMPT
+        : activeQuickPrompt?.prompt || '';
     const rawPrompt =
       overridePrompt !== undefined
         ? overridePrompt
@@ -407,7 +435,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
           ? fallbackPrompt || input
           : input;
     const prompt = rawPrompt.trim();
-    if (!prompt || !paragraph || streaming) return;
+    if (!prompt || (!paragraph && !draftPdfRect && !activeThread) || streaming) return;
 
     setError(null);
     setStreaming(true);
@@ -419,15 +447,22 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
     try {
       let threadId = activeThreadId;
       if (!threadId) {
-        const intentTag: IntentTag = activeQuickPrompt?.intentTag || 'custom';
+        const intentTag: IntentTag =
+          selectedPromptId === 'formula_snip'
+            ? 'explain'
+            : activeQuickPrompt?.intentTag || 'custom';
         const created = await api.createThread({
           bookId,
-          paragraphId: paragraph.id,
-          selectedText: draftSelection || paragraph.text,
+          paragraphId: paragraph?.id ?? 0,
+          selectedText:
+            draftSelection ||
+            (draftPdfRect ? `第 ${draftPdfRect.page} 页公式/图示框选` : paragraph?.text || ''),
           selectionStart: draftRange.start,
           selectionEnd: draftRange.end,
           spans: draftSpans.length > 0 ? draftSpans : null,
           links: draftLinks.length > 0 ? draftLinks : null,
+          imageDataUrl: draftImageDataUrl || null,
+          pdfRect: draftPdfRect || null,
           intentTag,
           kind: 'ai',
           originalExcerpt: selectedOriginal,
@@ -504,9 +539,14 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
     setSelectedPromptId(saved[0].id);
   };
 
-  if (!paragraph) return null;
+  if (!paragraph && !draftPdfRect && !activeThread) return null;
 
-  const canSendAi = Boolean((isDefaultPrefill ? activeQuickPrompt?.prompt || input : input).trim());
+  const canSendAi = Boolean(
+    (isDefaultPrefill
+      ? (selectedPromptId === 'formula_snip' ? DEFAULT_FORMULA_SNIP_PROMPT : activeQuickPrompt?.prompt) || input
+      : input
+    ).trim()
+  );
 
   return (
     <aside
@@ -532,13 +572,16 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
           <span className="font-semibold text-sm truncate">
             {currentKind === 'note' ? '段内笔记' : 'AI 提问'} ·{' '}
             {(() => {
+              if (displayedPdfRect) {
+                return `第 ${displayedPdfRect.page} 页框选`;
+              }
               const spans = activeThread?.spans || draftSpans;
               if (spans && spans.length > 1) {
                 const firstIdx = spans[0].paraIndex + 1;
                 const lastIdx = spans[spans.length - 1].paraIndex + 1;
                 return `第 ${firstIdx}–${lastIdx} 段`;
               }
-              return `第 ${paragraph.paraIndex + 1} 段`;
+              return `第 ${(paragraph?.paraIndex ?? activeThread?.paraIndex ?? 0) + 1} 段`;
             })()}
           </span>
           <span
@@ -661,20 +704,80 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
         </div>
       )}
 
-      {/* Selected quote + Original excerpt */}
+      {/* Selected quote + Formula/Region Image Snip + Original excerpt */}
       <div
-        className="px-4 py-3 border-b text-xs space-y-2 max-h-56 overflow-y-auto shrink-0"
+        className="px-4 py-3 border-b text-xs space-y-2 max-h-64 overflow-y-auto shrink-0"
         style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-page)' }}
       >
-        <div
-          className="pl-2.5 border-l-2 leading-relaxed reading-serif text-[13px]"
-          style={{
-            borderColor: currentKind === 'note' ? '#c98a2e' : 'var(--accent)',
-            color: 'var(--text-main)',
-          }}
-        >
-          {activeThread ? activeThread.selectedText : draftSelection || paragraph.text}
-        </div>
+        {displayedImage && (
+          <div
+            className="rounded-lg border overflow-hidden"
+            style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-surface)' }}
+          >
+            <div
+              className="flex items-center justify-between px-2.5 py-1 border-b text-[11px]"
+              style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
+            >
+              <span className="inline-flex items-center gap-1 font-medium" style={{ color: 'var(--accent)' }}>
+                <ImageIcon className="w-3 h-3" />
+                {displayedPdfRect ? `PDF 第 ${displayedPdfRect.page} 页公式/图示框选` : '已附图像截图'}
+              </span>
+              <div className="flex items-center gap-2">
+                {displayedPdfRect && onJumpToPdfRect && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpToPdfRect(displayedPdfRect)}
+                    className="hover:underline cursor-pointer"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    定位该页
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(displayedImage)}
+                  className="inline-flex items-center gap-0.5 hover:opacity-100 opacity-75 cursor-pointer"
+                  title="查看大图"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  放大
+                </button>
+              </div>
+            </div>
+            <div
+              onClick={() => setLightboxImage(displayedImage)}
+              className="p-2 flex items-center justify-center cursor-zoom-in bg-white/95"
+            >
+              <img
+                src={displayedImage}
+                alt="框选公式截图"
+                className="max-h-36 max-w-full object-contain rounded"
+              />
+            </div>
+          </div>
+        )}
+
+        {(() => {
+          const quoteText = activeThread
+            ? activeThread.selectedText
+            : draftSelection || (displayedPdfRect ? `第 ${displayedPdfRect.page} 页公式/区域框选` : paragraph?.text || '');
+          if (!quoteText) return null;
+          return (
+            <div
+              className="pl-2.5 border-l-2 leading-relaxed reading-serif text-[13px] reading-math"
+              style={{
+                borderColor: currentKind === 'note' ? '#c98a2e' : 'var(--accent)',
+                color: 'var(--text-main)',
+              }}
+            >
+              {hasMathSyntax(quoteText) ? (
+                <span dangerouslySetInnerHTML={{ __html: renderPlainTextWithMath(quoteText) }} />
+              ) : (
+                quoteText
+              )}
+            </div>
+          );
+        })()}
 
         {/* Original book alignment bar (chapter-aware) */}
         {!activeThread && draftMode === 'ai' && hasPairedBook && (
@@ -838,7 +941,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
                     }
                   }
                 }}
-                dangerouslySetInnerHTML={{ __html: marked.parse(noteDraft) as string }}
+                dangerouslySetInnerHTML={{ __html: renderMarkdownWithMath(noteDraft) }}
               />
             ) : (
               <textarea
@@ -1286,7 +1389,12 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
             {m.role === 'assistant' ? (
               <div
                 className="md-body"
-                dangerouslySetInnerHTML={{ __html: marked.parse(m.content) as string }}
+                dangerouslySetInnerHTML={{ __html: renderMarkdownWithMath(m.content) }}
+              />
+            ) : hasMathSyntax(m.content) ? (
+              <div
+                className="leading-relaxed reading-math whitespace-pre-wrap"
+                dangerouslySetInnerHTML={{ __html: renderPlainTextWithMath(m.content) }}
               />
             ) : (
               <div className="whitespace-pre-wrap leading-relaxed">{m.content}</div>
@@ -1306,7 +1414,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
             {streamText ? (
               <div
                 className="md-body"
-                dangerouslySetInnerHTML={{ __html: marked.parse(streamText) as string }}
+                dangerouslySetInnerHTML={{ __html: renderMarkdownWithMath(streamText) }}
               />
             ) : null}
           </div>
@@ -1423,6 +1531,32 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
                 </button>
               )}
             </div>
+          </div>
+        </div>
+      )}
+      {/* Lightbox modal for inspecting cropped formula image */}
+      {lightboxImage && (
+        <div
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-6 cursor-zoom-out"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-[90vw] max-h-[85vh] bg-white rounded-xl p-3 shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              className="absolute -top-3 -right-3 w-7 h-7 rounded-full bg-black/80 text-white flex items-center justify-center cursor-pointer"
+              title="关闭"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <img
+              src={lightboxImage}
+              alt="放大公式截图"
+              className="max-w-[85vw] max-h-[78vh] object-contain rounded"
+            />
           </div>
         </div>
       )}

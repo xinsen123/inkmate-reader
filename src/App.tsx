@@ -28,6 +28,7 @@ import type {
   Book,
   ChapterSummary,
   Paragraph,
+  PdfRect,
   PublicAiProvider,
   ShortcutConfig,
   TextSpan,
@@ -40,8 +41,10 @@ import { ThreadDrawer } from './components/ThreadDrawer';
 import { AllNotesModal, MemoryModal, SettingsModal } from './components/SidePanels';
 import { TocSidebar, type LeftSidebarTab } from './components/TocSidebar';
 import { SplitReaderPane } from './components/SplitReaderPane';
+import { PdfViewerPane } from './components/PdfViewerPane';
 import { LibraryView, type ShelfFilter } from './components/LibraryView';
 import { buildAnnotatedSegments } from './utils/highlight';
+import { extractSelectionWithLatex, hasMathSyntax, renderPlainTextWithMath } from './utils/markdown';
 import {
   DEFAULT_TYPOGRAPHY,
   loadShortcuts,
@@ -84,11 +87,25 @@ export default function App() {
   const [paragraphs, setParagraphs] = useState<Paragraph[]>([]);
   const [activeParaIndex, setActiveParaIndex] = useState(0);
 
-  // Typography, Zen mode & customizable shortcuts
+  // Typography, Zen mode, KaTeX math rendering & customizable shortcuts
   const [typography, setTypography] = useState<TypographyConfig>(() => loadTypography());
+  const [renderMathInText, setRenderMathInText] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('moban_render_math') !== '0';
+    } catch {
+      return true;
+    }
+  });
   const [showTypography, setShowTypography] = useState(false);
   const [zenMode, setZenMode] = useState(false);
   const [shortcuts, setShortcuts] = useState<ShortcutConfig>(() => loadShortcuts());
+
+  // PDF Native Canvas View & Multimodal Snipping state
+  const [readerViewMode, setReaderViewMode] = useState<'text' | 'pdf'>('text');
+  const [bookThreads, setBookThreads] = useState<Thread[]>([]);
+  const [pdfJumpTarget, setPdfJumpTarget] = useState<{ page: number; seq: number } | null>(null);
+  const [draftImageDataUrl, setDraftImageDataUrl] = useState<string | null>(null);
+  const [draftPdfRect, setDraftPdfRect] = useState<PdfRect | null>(null);
 
   // Navigation back-stack (for Alt+Left jump back after TOC/Search jumps)
   const [navHistory, setNavHistory] = useState<Array<{ chapterIndex: number; paraIndex: number }>>([]);
@@ -341,26 +358,46 @@ export default function App() {
     setSelectedPara(null);
     setSelectedParaIds([]);
     setActiveThreadId(null);
+    setDraftImageDataUrl(null);
+    setDraftPdfRect(null);
     setFloatMenu(null);
     setNavHistory([]);
     setSplitPane(null);
+    setPdfJumpTarget(null);
 
-    const chaps = await api.getChapters(fresh.id);
+    const preferPdf = fresh.format === 'pdf' && Boolean(fresh.hasAsset);
+    setReaderViewMode(preferPdf ? 'pdf' : 'text');
+
+    const [chaps, allThs] = await Promise.all([
+      api.getChapters(fresh.id),
+      preferPdf ? api.listThreads(fresh.id).catch(() => []) : Promise.resolve([]),
+    ]);
     setChapters(chaps);
+    setBookThreads(allThs);
     const idx = targetChapter ?? Math.min(fresh.lastChapterIndex, Math.max(chaps.length - 1, 0));
     setChapterIndex(idx);
     const paras = await api.getChapterParagraphs(fresh.id, idx);
     setParagraphs(paras);
 
     const resumePara = targetPara ?? (targetChapter === undefined ? fresh.lastParagraphIndex : 0);
-    scrollToParagraphIndex(paras, resumePara, resumePara > 0);
-    if (targetChapter === undefined && (idx > 0 || resumePara > 0)) {
-      showToast(`已定位至上次阅读位置：第 ${idx + 1} 章 · 第 ${resumePara + 1} 段`);
+    if (!preferPdf) {
+      scrollToParagraphIndex(paras, resumePara, resumePara > 0);
+      if (targetChapter === undefined && (idx > 0 || resumePara > 0)) {
+        showToast(`已定位至上次阅读位置：第 ${idx + 1} 章 · 第 ${resumePara + 1} 段`);
+      }
     }
   };
 
   const switchChapter = async (idx: number, targetPara = 0, pushHistory = true) => {
     if (!activeBook || idx < 0 || idx >= chapters.length) return;
+    if (readerViewMode === 'pdf' && activeBook.format === 'pdf' && activeBook.hasAsset) {
+      const m = chapters[idx]?.title?.match(/第\s*(\d+)/);
+      if (m) {
+        setChapterIndex(idx);
+        setPdfJumpTarget({ page: Number(m[1]), seq: Date.now() });
+        return;
+      }
+    }
     if (pushHistory && (idx !== chapterIndex || Math.abs(targetPara - activeParaIndex) > 3)) {
       setNavHistory((prev) => [...prev.slice(-19), { chapterIndex, paraIndex: activeParaIndex }]);
     }
@@ -514,17 +551,61 @@ export default function App() {
   const refreshCurrentParagraphThreads = async (para?: Paragraph | null) => {
     const target = para ?? selectedPara;
     if (!activeBook) return;
-    const [paras, chaps] = await Promise.all([
+    const [paras, chaps, allThs] = await Promise.all([
       api.getChapterParagraphs(activeBook.id, chapterIndex),
       api.getChapters(activeBook.id),
+      activeBook.format === 'pdf' ? api.listThreads(activeBook.id).catch(() => []) : Promise.resolve(bookThreads),
     ]);
     setParagraphs(paras);
     setChapters(chaps);
-    if (target) {
+    if (activeBook.format === 'pdf') {
+      setBookThreads(allThs);
+    }
+    if (readerViewMode === 'pdf' && (draftPdfRect || activeThreadId)) {
+      const targetPage =
+        draftPdfRect?.page || allThs.find((t) => t.id === activeThreadId)?.pdfRect?.page;
+      if (targetPage) {
+        setParaThreads(allThs.filter((t) => t.pdfRect?.page === targetPage));
+      } else if (target) {
+        const list = await api.listThreads(activeBook.id, { paragraphId: target.id });
+        setParaThreads(list);
+      }
+    } else if (target) {
       const list = await api.listThreads(activeBook.id, { paragraphId: target.id });
       setParaThreads(list);
     }
     await refreshBooks();
+  };
+
+  const openPdfSnipDrawer = (snip: { imageDataUrl: string; pdfRect: PdfRect; mode: ThreadKind }) => {
+    if (!activeBook) return;
+    setFloatMenu(null);
+    setDraftImageDataUrl(snip.imageDataUrl);
+    setDraftPdfRect(snip.pdfRect);
+    setDraftSelection(`第 ${snip.pdfRect.page} 页公式/图示框选`);
+    setDraftRange({ start: null, end: null });
+    setDraftSpans([]);
+    setDraftMode(snip.mode);
+    setActiveThreadId(null);
+    setSelectedPara(paragraphs[0] || null);
+    setSelectedParaIds([]);
+    setParaThreads(bookThreads.filter((t) => t.pdfRect?.page === snip.pdfRect.page));
+  };
+
+  const openPdfThreadDrawer = (thread: Thread) => {
+    if (!activeBook) return;
+    setFloatMenu(null);
+    setDraftImageDataUrl(null);
+    setDraftPdfRect(null);
+    setDraftMode(thread.kind);
+    setActiveThreadId(thread.id);
+    const samePage = thread.pdfRect
+      ? bookThreads.filter((t) => t.pdfRect?.page === thread.pdfRect?.page)
+      : [thread];
+    setParaThreads(samePage.some((t) => t.id === thread.id) ? samePage : [thread, ...samePage]);
+    const matchedPara = paragraphs.find((p) => p.id === thread.paragraphId) || paragraphs[0] || null;
+    setSelectedPara(matchedPara);
+    setSelectedParaIds([]);
   };
 
   const openParagraphDrawer = async (
@@ -541,6 +622,8 @@ export default function App() {
   ) => {
     if (!activeBook) return;
     setFloatMenu(null);
+    setDraftImageDataUrl(null);
+    setDraftPdfRect(null);
     setSelectedPara(para);
     setDraftSelection(options?.selText ?? para.text);
     setDraftRange({ start: options?.start ?? null, end: options?.end ?? null });
@@ -592,8 +675,30 @@ export default function App() {
       return;
     }
 
+    const hasMathNode = bodyNodes.some((el) => el.dataset.mathPara === 'true');
     const spans: TextSpan[] = [];
     const parts: string[] = [];
+
+    if (hasMathNode) {
+      const extracted = extractSelectionWithLatex(range);
+      if (extracted.length < 2) {
+        setFloatMenu(null);
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      const x = clientPos?.x ?? rect.left + rect.width / 2;
+      const y = clientPos ? clientPos.y - 12 : rect.top - 48;
+      setFloatMenu({
+        x: Math.min(Math.max(x, 120), window.innerWidth - 120),
+        y: Math.max(y, 58),
+        para: anchorPara,
+        text: extracted,
+        start: null,
+        end: null,
+        spans: [],
+      });
+      return;
+    }
 
     bodyNodes.forEach((el, idx) => {
       const pid = Number(el.dataset.paraId);
@@ -700,6 +805,15 @@ export default function App() {
 
   const handleJumpToThread = async (thread: Thread) => {
     if (!activeBook) return;
+    if (thread.pdfRect && activeBook.format === 'pdf' && activeBook.hasAsset) {
+      setReaderViewMode('pdf');
+      const allThs = await api.listThreads(activeBook.id).catch(() => bookThreads);
+      setBookThreads(allThs);
+      openPdfThreadDrawer(thread);
+      setPdfJumpTarget({ page: thread.pdfRect.page, seq: Date.now() });
+      return;
+    }
+    setReaderViewMode('text');
     setNavHistory((prev) => [...prev.slice(-19), { chapterIndex, paraIndex: activeParaIndex }]);
     let paras = paragraphs;
     if (thread.chapterIndex !== chapterIndex) {
@@ -880,6 +994,41 @@ export default function App() {
           <div className="flex items-center gap-1.5 shrink-0">
             {activeBook && (
               <>
+                {activeBook.format === 'pdf' && activeBook.hasAsset && (
+                  <div
+                    className="inline-flex items-center rounded-lg border p-0.5 text-xs shrink-0"
+                    style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-page)' }}
+                    title="在原版 PDF 排版画布与重排文本流之间切换"
+                  >
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setReaderViewMode('pdf');
+                        const list = await api.listThreads(activeBook.id).catch(() => []);
+                        setBookThreads(list);
+                      }}
+                      className="px-2 py-1 rounded-md cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: readerViewMode === 'pdf' ? 'var(--accent)' : 'transparent',
+                        color: readerViewMode === 'pdf' ? '#fff' : 'var(--text-muted)',
+                      }}
+                    >
+                      原版画布
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReaderViewMode('text')}
+                      className="px-2 py-1 rounded-md cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: readerViewMode === 'text' ? 'var(--accent)' : 'transparent',
+                        color: readerViewMode === 'text' ? '#fff' : 'var(--text-muted)',
+                      }}
+                    >
+                      文本流
+                    </button>
+                  </div>
+                )}
+
                 <button
                   onClick={toggleSplitView}
                   className="px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border cursor-pointer"
@@ -985,6 +1134,23 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+                      <label
+                        className="flex items-center justify-between pt-2 border-t cursor-pointer"
+                        style={{ borderColor: 'var(--border-color)', color: 'var(--text-main)' }}
+                      >
+                        <span>正文公式渲染 (KaTeX)</span>
+                        <input
+                          type="checkbox"
+                          checked={renderMathInText}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setRenderMathInText(next);
+                            try {
+                              localStorage.setItem('moban_render_math', next ? '1' : '0');
+                            } catch {}
+                          }}
+                        />
+                      </label>
                     </div>
                   )}
                 </div>
@@ -1148,9 +1314,20 @@ export default function App() {
             </>
           )}
 
-          {/* Center Area: Primary Reader + Optional VS Code Split Comparative Reader */}
+          {/* Center Area: Primary Reader (Native PDF Canvas OR Reflowable Text) + Optional Split Reader */}
           <div ref={centerSplitAreaRef} className="flex-1 flex overflow-hidden min-w-0">
-            {/* Primary Reading Pane */}
+            {readerViewMode === 'pdf' && activeBook.format === 'pdf' && activeBook.hasAsset ? (
+              <PdfViewerPane
+                bookId={activeBook.id}
+                bookTitle={activeBook.title}
+                dark={dark}
+                threads={bookThreads}
+                activeThreadId={activeThreadId}
+                jumpTarget={pdfJumpTarget}
+                onSnipAction={(snip) => openPdfSnipDrawer(snip)}
+                onSelectPdfThread={(th) => openPdfThreadDrawer(th)}
+              />
+            ) : (
             <div
               ref={readerScrollRef}
               onClick={() => {
@@ -1180,6 +1357,7 @@ export default function App() {
                     const isSelected = selectedParaIds.includes(p.id) || selectedPara?.id === p.id;
                     const hasThreads = p.threadCount > 0;
                     const isFlashing = flashParaId === p.id;
+                    const paraHasMath = renderMathInText && hasMathSyntax(p.text);
                     const segments = buildAnnotatedSegments(p.text, p.annotations);
 
                     return (
@@ -1196,7 +1374,8 @@ export default function App() {
                         <div
                           data-para-text="true"
                           data-para-id={p.id}
-                          className={typography.fontFamily === 'serif' ? 'reading-serif' : ''}
+                          data-math-para={paraHasMath ? 'true' : undefined}
+                          className={`${typography.fontFamily === 'serif' ? 'reading-serif' : ''} ${paraHasMath ? 'reading-math' : ''}`}
                           style={
                             p.kind === 'heading'
                               ? { fontSize: `${typography.fontSize + 1.5}px`, fontWeight: 700, marginTop: '0.5rem' }
@@ -1213,8 +1392,15 @@ export default function App() {
                           }
                         >
                           {segments.map((seg, sIdx) => {
+                            const segHasMath = paraHasMath && hasMathSyntax(seg.text);
+                            const renderSegContent = () =>
+                              segHasMath ? (
+                                <span dangerouslySetInnerHTML={{ __html: renderPlainTextWithMath(seg.text) }} />
+                              ) : (
+                                seg.text
+                              );
                             if (seg.annotations.length === 0) {
-                              return <React.Fragment key={sIdx}>{seg.text}</React.Fragment>;
+                              return <React.Fragment key={sIdx}>{renderSegContent()}</React.Fragment>;
                             }
                             const hasNote = seg.annotations.some((a) => a.kind === 'note');
                             const hasAi = seg.annotations.some((a) => a.kind === 'ai');
@@ -1240,7 +1426,7 @@ export default function App() {
                                     });
                                   }}
                                 >
-                                  {seg.text}
+                                  {renderSegContent()}
                                 </span>
                                 {seg.endingAnnotations.map((endAnn) => (
                                   <span
@@ -1331,6 +1517,7 @@ export default function App() {
                 </div>
               </article>
             </div>
+            )}
 
             {/* Optional Right Comparative Split Pane */}
             {splitPane && (
@@ -1415,7 +1602,7 @@ export default function App() {
           )}
 
           {/* Right Resizable Note & AI Thread Drawer */}
-          {selectedPara && !zenMode && (
+          {(selectedPara || draftPdfRect || activeThreadId) && !zenMode && (
             <>
               <div
                 className={`resize-handle ${resizingSide === 'right' ? 'dragging' : ''}`}
@@ -1431,6 +1618,8 @@ export default function App() {
                 draftSelection={draftSelection}
                 draftRange={draftRange}
                 draftSpans={draftSpans}
+                draftImageDataUrl={draftImageDataUrl}
+                draftPdfRect={draftPdfRect}
                 draftMode={draftMode}
                 threads={paraThreads}
                 activeThreadId={activeThreadId}
@@ -1443,6 +1632,12 @@ export default function App() {
                 pendingExternalLink={pendingExternalLink}
                 onClearPendingLink={() => setPendingExternalLink(null)}
                 onOpenBookRef={(lk, target) => void handleOpenBookRef(lk, target)}
+                onJumpToPdfRect={(rect) => {
+                  if (activeBook.format === 'pdf' && activeBook.hasAsset) {
+                    setReaderViewMode('pdf');
+                    setPdfJumpTarget({ page: rect.page, seq: Date.now() });
+                  }
+                }}
                 onProviderChange={(pid) => void handleQuickProviderChange(pid)}
                 onModelChange={handleQuickModelChange}
                 onRefreshModels={() => void loadModelState(activeProviderId)}
@@ -1453,7 +1648,7 @@ export default function App() {
                   const hit = paraThreads.find((t) => t.id === id);
                   if (hit?.spans && hit.spans.length > 0) {
                     setSelectedParaIds(hit.spans.map((sp) => sp.paragraphId));
-                  } else if (selectedPara) {
+                  } else if (selectedPara && !hit?.pdfRect) {
                     setSelectedParaIds([selectedPara.id]);
                   }
                 }}
@@ -1461,6 +1656,9 @@ export default function App() {
                 onClose={() => {
                   setSelectedPara(null);
                   setSelectedParaIds([]);
+                  setActiveThreadId(null);
+                  setDraftImageDataUrl(null);
+                  setDraftPdfRect(null);
                 }}
                 onThreadsChanged={() => refreshCurrentParagraphThreads()}
               />

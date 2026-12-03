@@ -16,9 +16,11 @@ import {
   getEffectiveAiConfig,
   getPublicAiSettings,
   loadEnvLocal,
+  parseImageDataUrl,
   streamChatCompletion,
   toPublicProvider,
   updateProvider,
+  type ChatMessageInput,
 } from './ai.ts';
 import type { BookBundleV1, IntentTag, LibraryBackupV1, ServerNetworkSettings } from '../shared/types.ts';
 
@@ -98,13 +100,13 @@ function sendDownload(
   res.end(content);
 }
 
-async function readJsonBody(req: http.IncomingMessage, maxBytes = 50 * 1024 * 1024): Promise<any> {
+async function readJsonBody(req: http.IncomingMessage, maxBytes = 80 * 1024 * 1024): Promise<any> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > maxBytes) throw new Error('请求体超过 50MB 限制');
+    if (total > maxBytes) throw new Error('请求体超过 80MB 限制');
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf-8');
@@ -114,12 +116,16 @@ async function readJsonBody(req: http.IncomingMessage, maxBytes = 50 * 1024 * 10
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
   '.ico': 'image/x-icon',
   '.json': 'application/json; charset=utf-8',
+  '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
 };
 
 export async function createReaderServer(options: ReaderServerOptions = {}): Promise<ReaderServerHandle> {
@@ -212,8 +218,9 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET,POST,PATCH,PUT,DELETE,OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Allow-Methods': 'GET,HEAD,POST,PATCH,PUT,DELETE,OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Range',
+        'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
       });
       res.end();
       return;
@@ -279,12 +286,14 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
         }
 
         let parsed;
+        let pdfBuffer: Buffer | null = null;
         if (ext === '.epub') {
           if (!body.base64) return sendJson(res, 400, { error: 'EPUB 导入需要 base64 内容' });
           parsed = await parseEpub(filename, Buffer.from(String(body.base64), 'base64'));
         } else if (ext === '.pdf') {
           if (!body.base64) return sendJson(res, 400, { error: 'PDF 导入需要 base64 内容' });
-          parsed = await parsePdf(filename, Buffer.from(String(body.base64), 'base64'));
+          pdfBuffer = Buffer.from(String(body.base64), 'base64');
+          parsed = await parsePdf(filename, pdfBuffer);
         } else if (ext === '.docx') {
           if (!body.base64) return sendJson(res, 400, { error: 'DOCX 导入需要 base64 内容' });
           parsed = await parseDocx(filename, Buffer.from(String(body.base64), 'base64'));
@@ -304,7 +313,11 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
             : String(body.text || '');
           parsed = parseTxt(filename, text);
         }
-        const book = db.importBook(parsed);
+        let book = db.importBook(parsed);
+        if (pdfBuffer) {
+          db.saveBookAsset(book.id, '.pdf', pdfBuffer);
+          book = db.getBook(book.id) || book;
+        }
         if (typeof body.folder === 'string' && body.folder.trim()) {
           const updated = db.updateBook(book.id, { folder: body.folder.trim() });
           return sendJson(res, 201, { book: updated || book });
@@ -317,6 +330,70 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
         const bundle = (body.bundle || body) as BookBundleV1;
         const book = db.importBookBundle(bundle);
         return sendJson(res, 201, { book });
+      }
+
+      // Binary original book asset (e.g. PDF) with HTTP Range (206 Partial Content) streaming
+      const assetMatch = pathname.match(/^\/api\/books\/([^/]+)\/asset$/);
+      if (assetMatch && (method === 'GET' || method === 'HEAD')) {
+        const asset = db.getBookAsset(assetMatch[1]);
+        if (!asset) return sendJson(res, 404, { error: '该书未保存原始文件资产' });
+
+        const total = asset.size;
+        const baseHeaders: Record<string, string | number> = {
+          'Content-Type': asset.mimeType,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=3600',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
+        };
+
+        const rangeHeader = req.headers.range;
+        if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+          const [startStr, endStr] = rangeHeader.trim().replace(/^bytes=/i, '').split('-');
+          let start = startStr === '' ? Math.max(0, total - Number(endStr)) : Number(startStr);
+          let end = endStr === '' ? total - 1 : Number(endStr);
+          if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || start > end) {
+            res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${total}` });
+            res.end();
+            return;
+          }
+          end = Math.min(end, total - 1);
+          const chunkSize = end - start + 1;
+          res.writeHead(206, {
+            ...baseHeaders,
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Content-Length': chunkSize,
+          });
+          if (method === 'HEAD') {
+            res.end();
+            return;
+          }
+          if (asset.filePath) {
+            fs.createReadStream(asset.filePath, { start, end }).pipe(res);
+          } else if (asset.buffer) {
+            res.end(asset.buffer.subarray(start, end + 1));
+          } else {
+            res.end();
+          }
+          return;
+        }
+
+        res.writeHead(200, {
+          ...baseHeaders,
+          'Content-Length': total,
+        });
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        if (asset.filePath) {
+          fs.createReadStream(asset.filePath).pipe(res);
+        } else if (asset.buffer) {
+          res.end(asset.buffer);
+        } else {
+          res.end();
+        }
+        return;
       }
 
       // Single book export: bundle (.moban.json) & notes (.md)
@@ -517,7 +594,7 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
         const body = await readJsonBody(req);
         const thread = db.createThread({
           bookId: String(body.bookId),
-          paragraphId: Number(body.paragraphId),
+          paragraphId: typeof body.paragraphId === 'number' ? body.paragraphId : Number(body.paragraphId || 0),
           selectedText: String(body.selectedText || ''),
           intentTag: (body.intentTag || (body.kind === 'note' ? 'note' : 'explain')) as IntentTag,
           originalExcerpt: body.originalExcerpt ? String(body.originalExcerpt) : null,
@@ -527,6 +604,8 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
           selectionEnd: typeof body.selectionEnd === 'number' ? body.selectionEnd : null,
           spans: Array.isArray(body.spans) ? body.spans : null,
           links: Array.isArray(body.links) ? body.links : null,
+          imageDataUrl: typeof body.imageDataUrl === 'string' ? body.imageDataUrl : null,
+          pdfRect: body.pdfRect && typeof body.pdfRect === 'object' ? body.pdfRect : null,
         });
         return sendJson(res, 201, { thread });
       }
@@ -545,6 +624,8 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
           intentTag: typeof body.intentTag === 'string' ? body.intentTag : undefined,
           originalExcerpt: body.originalExcerpt !== undefined ? body.originalExcerpt : undefined,
           links: Array.isArray(body.links) ? body.links : undefined,
+          imageDataUrl: body.imageDataUrl !== undefined ? body.imageDataUrl : undefined,
+          pdfRect: body.pdfRect !== undefined ? body.pdfRect : undefined,
         });
         if (!thread) return sendJson(res, 404, { error: '记录不存在' });
         return sendJson(res, 200, { thread });
@@ -589,20 +670,34 @@ export async function createReaderServer(options: ReaderServerOptions = {}): Pro
         const cfg = getEffectiveAiConfig(db, envDefaults, requestedProviderId);
         const activeModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : cfg.model;
 
+        const threadImg = parseImageDataUrl(
+          typeof body.imageDataUrl === 'string' && body.imageDataUrl.trim()
+            ? body.imageDataUrl
+            : thread.imageDataUrl
+        );
+
         const systemPrompt = buildReadingSystemPrompt({
           bookTitle: book.title,
           author: book.author,
           surroundingContext,
           selectedText: thread.selectedText,
           originalExcerpt: thread.originalExcerpt,
+          hasImageAttachment: Boolean(threadImg),
           memories,
           glossary,
           extraPrompt: cfg.systemPromptExtra,
         });
 
-        const chatMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+        let attachedThreadImg = false;
+        const chatMessages: ChatMessageInput[] = [
           { role: 'system', content: systemPrompt },
-          ...updatedThread.messages.map((m) => ({ role: m.role, content: m.content })),
+          ...updatedThread.messages.map((m) => {
+            if (threadImg && !attachedThreadImg && m.role === 'user') {
+              attachedThreadImg = true;
+              return { role: m.role, content: m.content, images: [threadImg] };
+            }
+            return { role: m.role, content: m.content };
+          }),
         ];
 
         res.writeHead(200, {

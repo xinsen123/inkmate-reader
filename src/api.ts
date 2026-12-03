@@ -9,6 +9,7 @@ import type {
   GlossaryTerm,
   IntentTag,
   Paragraph,
+  PdfRect,
   PublicAiProvider,
   QuickPromptItem,
   ReadingMemory,
@@ -132,7 +133,7 @@ export const api = {
 
   createThread: (input: {
     bookId: string;
-    paragraphId: number;
+    paragraphId?: number;
     selectedText: string;
     intentTag: IntentTag;
     originalExcerpt?: string | null;
@@ -142,6 +143,8 @@ export const api = {
     selectionEnd?: number | null;
     spans?: TextSpan[] | null;
     links?: AnnotationLink[] | null;
+    imageDataUrl?: string | null;
+    pdfRect?: PdfRect | null;
   }) =>
     jsonFetch<{ thread: Thread }>('/api/threads', {
       method: 'POST',
@@ -156,6 +159,8 @@ export const api = {
       intentTag?: IntentTag;
       originalExcerpt?: string | null;
       links?: AnnotationLink[];
+      imageDataUrl?: string | null;
+      pdfRect?: PdfRect | null;
     }
   ) =>
     jsonFetch<{ thread: Thread }>(`/api/threads/${id}`, {
@@ -301,6 +306,7 @@ export const api = {
       body: JSON.stringify({ lanEnabled }),
     }).then((r) => r.network),
 
+  getBookAssetUrl: (bookId: string) => `/api/books/${encodeURIComponent(bookId)}/asset`,
   getExportBookBundleUrl: (bookId: string) => `/api/books/${encodeURIComponent(bookId)}/export/bundle`,
   getExportBookMarkdownUrl: (bookId: string) => `/api/books/${encodeURIComponent(bookId)}/export/markdown`,
   getExportBackupUrl: (includeApiKey = false) => `/api/backup/export?includeApiKey=${includeApiKey ? '1' : '0'}`,

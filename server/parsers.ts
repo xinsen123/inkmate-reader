@@ -17,6 +17,7 @@ export interface ParsedBook {
   author: string;
   format: BookFormat;
   language: string;
+  pageCount?: number;
   chapters: ParsedChapter[];
 }
 
@@ -569,15 +570,31 @@ export async function parsePdf(filename: string, buffer: Buffer): Promise<Parsed
 
   await loadingTask.destroy();
 
+  // Support pure scanned / image-only PDFs (e.g. classical math monographs) without failing
   if (pageGroups.length === 0) {
-    throw new Error('PDF 中未提取到可选中文字（可能是纯图片扫描件）');
+    if (numPages <= 0) {
+      throw new Error('PDF 文件不包含任何有效页面');
+    }
+    for (let startPage = 1; startPage <= numPages; startPage += pagesPerGroup) {
+      const endPage = Math.min(numPages, startPage + pagesPerGroup - 1);
+      const groupTitle = startPage === endPage ? `第 ${startPage} 页` : `第 ${startPage}–${endPage} 页`;
+      const paragraphs: ParsedParagraph[] = [];
+      for (let pageNo = startPage; pageNo <= endPage; pageNo++) {
+        paragraphs.push({
+          kind: 'paragraph',
+          text: `第 ${pageNo} 页（原版影印/图像页，建议在「原版画布」模式下阅读并使用框选工具截取公式或段落向 AI 提问）`,
+        });
+      }
+      pageGroups.push({ title: groupTitle, paragraphs });
+    }
   }
 
   return {
     title,
     author,
     format: 'pdf',
-    language: detectLanguage(sample),
+    language: sample ? detectLanguage(sample) : 'zh',
+    pageCount: numPages,
     chapters: pageGroups,
   };
 }
